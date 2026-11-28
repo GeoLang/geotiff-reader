@@ -1,0 +1,140 @@
+=== TIFF directory 0 ===
+TIFF Directory at offset 0x56 (86)
+  Image Width: 301 Image Length: 121
+  Tile Width: 256 Tile Length: 256
+  Bits/Sample: 32
+  Sample Format: IEEE floating point
+  Compression Scheme: AdobeDeflate
+  Photometric Interpretation: min-is-black
+  Extra Samples: 1<unspecified>
+  Samples/Pixel: 2
+  Planar Configuration: single image plane
+  ImageDescription: EPSG:4152 (NAD83(HARN)) to EPSG:8544 (NAD83(HARN Corrected)). Converted from https://geodesy.noaa.gov/pub/nadcon5/20160901release/Builds/nad83_1993.nad83_1997.prvi
+  DateTime: 2016:09:01 00:00:00
+  Copyright: Derived from work by NOAA. Public Domain
+  Tag 33550: 0.016667,0.016667,0.000000
+  Tag 33922: 0.000000,0.000000,0.000000,-69.000000,19.000000,0.000000
+  Tag 34735: 1,1,0,7,1024,0,1,2,1025,0,1,2,2048,0,1,4152,2049,34737,12,0,2054,0,1,9102,2057,34736,1,1,2059,34736,1,0
+  Tag 34736: 298.257222,6378137.000000
+  Tag 34737: NAD83(HARN)|
+  GDAL Metadata: <GDALMetadata>
+  <Item name="area_of_use">USA - Puerto Rico and the Virgin Islands</Item>
+  <Item name="auxiliary_data">ellipsoidal_height_offset</Item>
+  <Item name="interpolation_method">biquadratic</Item>
+  <Item name="target_crs_epsg_code">8544</Item>
+  <Item name="TYPE">HORIZONTAL_OFFSET</Item>
+  <Item name="UNITTYPE" sample="0" role="unittype">arc-second</Item>
+  <Item name="DESCRIPTION" sample="0" role="description">latitude_offset</Item>
+  <Item name="positive_value" sample="1">east</Item>
+  <Item name="UNITTYPE" sample="1" role="unittype">arc-second</Item>
+  <Item name="DESCRIPTION" sample="1" role="description">longitude_offset</Item>
+</GDALMetadata>
+
+  Predictor: floating point predictor 3 (0x3)
+Tile (0,0):
+ 0a c0 6b 3b 1c cf 21 3c 1c 9c 6a 3b 2c 97 21 3c 1d 76 69 3b d8 5e 21 3c
+ 18 4f 68 3b 72 26 21 3c 78 27 67 3b 24 ee 20 3c f3 ff 65 3b 1b b6 20 3c
+ b2 d9 64 3b a4 7e 20 3c a5 b5 63 3b e5 47 20 3c 81 94 62 3b f1 11 20 3c
+ 96 76 61 3b c7 dc 1f 3c 53 5d 60 3b a4 a8 1f 3c 9f 48 5f 3b 72 75 1f 3c
+ 74 38 5e 3b 2c 43 1f 3c e1 2b 5d 3b 92 11 1f 3c e3 22 5c 3b 7d e0 1e 3c
+ 49 1c 5b 3b aa af 1e 3c 97 17 5a 3b f0 7e 1e 3c 86 13 59 3b 27 4e 1e 3c
+ 3e 0f 58 3b 66 1d 1e 3c b7 09 57 3b 8c ec 1d 3c 45 02 56 3b 8c bb 1d 3c
+ bd f8 54 3b 4c 8a 1d 3c ab ee 53 3b 0c 59 1d 3c 00 e4 52 3b b4 27 1d 3c
+ e7 d8 51 3b 45 f6 1c 3c ef cc 50 3b 9e c4 1c 3c 07 c1 4f 3b bb 92 1c 3c
+ 98 b4 4e 3b 72 60 1c 3c bb a7 4d 3b b1 2d 1c 3c bc 99 4c 3b 62 fa 1b 3c
+ 29 89 4b 3b 60 c6 1b 3c 2b 75 4a 3b 9d 91 1b 3c 06 5d 49 3b 07 5c 1b 3c
+ f7 40 48 3b b5 25 1b 3c 61 20 47 3b a5 ee 1a 3c ca fb 45 3b f1 b6 1a 3c
+ 1d d3 44 3b a7 7e 1a 3c 60 a7 43 3b e8 45 1a 3c b7 78 42 3b 67 0c 1a 3c
+ 27 48 41 3b 46 d2 19 3c 1b 16 40 3b 7a 97 19 3c 78 e3 3e 3b 4c 5c 19 3c
+ 25 ae 3d 3b 79 20 19 3c df 76 3c 3b 4c e4 18 3c fb 3c 3b 3b af a7 18 3c
+ 2c 02 3a 3b 00 6b 18 3c 4a c5 38 3b 1b 2e 18 3c fd 87 37 3b 58 f1 17 3c
+ 94 49 36 3b 8d b4 17 3c e4 0b 35 3b 14 78 17 3c cc cd 33 3b 64 3b 17 3c
+ da 90 32 3b a4 fe 16 3c 3e 54 31 3b 7d c1 16 3c 88 19 30 3b 25 84 16 3c
+ 82 db 2e 3b f6 44 16 3c c5 9a 2d 3b 27 04 16 3c 34 55 2c 3b 4d c1 15 3c
+ c6 0c 2b 3b 28 7d 15 3c 74 b9 29 3b 3a 36 15 3c db 5d 28 3b 69 ed 14 3c
+ 5a f8 26 3b 82 a2 14 3c 5d 8e 25 3b df 56 14 3c 70 1c 24 3b c6 09 14 3c
+ 54 a8 22 3b 85 bc 13 3c fa 31 21 3b 2b 6f 13 3c 46 bf 1f 3b df 22 13 3c
+ 07 4c 1e 3b fd d5 12 3c f2 dc 1c 3b 86 89 12 3c 3e 71 1b 3b 2e 3d 12 3c
+ d2 0c 1a 3b 1e f2 11 3c f1 a5 18 3b 72 a6 11 3c 10 40 17 3b 47 5b 11 3c
+ 85 d8 15 3b 2b 10 11 3c c3 74 14 3b 7c c6 10 3c 95 0e 13 3b f5 7c 10 3c
+ 6d ab 11 3b e6 34 10 3c a3 49 10 3b 0d ee 0f 3c ea ee 0e 3b 94 a9 0f 3c
+ 87 97 0d 3b e3 65 0f 3c 6c 48 0c 3b fd 23 0f 3c ba 00 0b 3b 73 e3 0e 3c
+ 0e c4 09 3b 4c a5 0e 3c 99 8a 08 3b d0 67 0e 3c 41 57 07 3b ec 2b 0e 3c
+ 71 27 06 3b 1a f1 0d 3c 14 ff 04 3b 64 b8 0d 3c 3d d8 03 3b 82 80 0d 3c
+ b6 b6 02 3b 72 4a 0d 3c 63 98 01 3b d5 15 0d 3c 6b 81 00 3b 90 e3 0c 3c
+ 6c dd fe 3a 76 b2 0c 3c e0 c7 fc 3a 4e 83 0c 3c 45 c0 fa 3a aa 55 0c 3c
+ b1 cb f8 3a 40 2a 0c 3c c1 de f6 3a fc ff 0b 3c 7e fd f4 3a 71 d7 0b 3c
+ c0 23 f3 3a 30 b0 0b 3c cc 56 f1 3a ba 8a 0b 3c 81 8e ef 3a 02 66 0b 3c
+ b6 cf ed 3a 75 42 0b 3c b7 17 ec 3a a7 1f 0b 3c 0d 6b ea 3a 0d fe 0a 3c
+ 8f c2 e8 3a f5 dc 0a 3c 43 22 e7 3a c2 bc 0a 3c 4e 87 e5 3a 20 9d 0a 3c
+ ce f5 e3 3a 65 7e 0a 3c ea 6a e2 3a 40 60 0a 3c 7d e9 e0 3a e6 42 0a 3c
+ f3 6e df 3a 18 26 0a 3c 7e fc dd 3a e6 09 0a 3c 75 8f dc 3a e4 ed 09 3c
+ bd 27 db 3a 03 d2 09 3c 00 c3 d9 3a f2 b5 09 3c 3a 60 d8 3a a7 99 09 3c
+ 3c fa d6 3a f5 7c 09 3c 35 8f d5 3a c8 5f 09 3c f7 1b d4 3a f9 41 09 3c
+ 8e a0 d2 3a 7a 23 09 3c d4 1d d1 3a 7a 04 09 3c 0b 94 cf 3a e1 e4 08 3c
+ 3e 03 ce 3a b4 c4 08 3c 40 6b cc 3a c6 a3 08 3c f7 ce ca 3a 58 82 08 3c
+ 8d 2d c9 3a 30 60 08 3c a2 87 c7 3a 5b 3d 08 3c 7d db c5 3a 98 19 08 3c
+ e0 2b c4 3a 5d f5 07 3c a7 76 c2 3a 67 d0 07 3c 83 bc c0 3a dc aa 07 3c
+ 03 fb be 3a 67 84 07 3c fb 35 bd 3a 94 5d 07 3c 5a 6b bb 3a 0c 36 07 3c
+ f1 9c b9 3a fc 0d 07 3c 5a c8 b7 3a ff e4 06 3c cd f1 b5 3a dc bb 06 3c
+ e8 16 b4 3a 2f 92 06 3c 36 39 b2 3a 36 68 06 3c dd 55 b0 3a 6d 3d 06 3c
+ 69 73 ae 3a db 12 06 3c 52 8f ac 3a ff e7 05 3c 27 ac aa 3a 2c bd 05 3c
+ bd c5 a8 3a b6 91 05 3c 58 e2 a6 3a 98 66 05 3c 07 fe a4 3a 2a 3b 05 3c
+ 66 1b a3 3a b2 0f 05 3c 69 35 a1 3a 72 e3 04 3c 3b 51 9f 3a ae b7 04 3c
+ 01 6a 9d 3a bd 8b 04 3c a5 81 9b 3a 06 60 04 3c d5 92 99 3a ab 33 04 3c
+ 46 a8 97 3a 1d 08 04 3c 25 be 95 3a 8d dc 03 3c 72 d8 93 3a 77 b1 03 3c
+ 2b f1 91 3a d4 85 03 3c 12 17 90 3a e1 5a 03 3c dd 43 8e 3a a4 2f 03 3c
+ d5 7b 8c 3a 94 04 03 3c a6 b4 8a 3a 98 d8 02 3c d7 f6 88 3a 38 ad 02 3c
+ 02 38 87 3a 9d 81 02 3c ee 78 85 3a 68 56 02 3c 6b af 83 3a 9d 2a 02 3c
+ 20 ec 81 3a da 00 02 3c 48 26 80 3a 43 d8 01 3c 03 c7 7c 3a ac b1 01 3c
+ e0 2e 79 3a a3 8b 01 3c 9e 9c 75 3a 81 68 01 3c 1d fa 71 3a d1 46 01 3c
+ 2e 54 6e 3a f2 26 01 3c 26 94 6a 3a 13 07 01 3c 33 cf 66 3a b6 e9 00 3c
+ 60 f2 62 3a ff cc 00 3c b0 09 5f 3a 53 b1 00 3c 69 03 5b 3a 5b 94 00 3c
+ c3 1d 57 3a cd 77 00 3c 36 52 53 3a 7f 59 00 3c db ba 4f 3a 21 3a 00 3c
+ d0 42 4c 3a 92 17 00 3c 19 3b 49 3a e4 e5 ff 3b 12 8a 46 3a 10 95 ff 3b
+ 5d 40 44 3a 71 3e ff 3b 66 2b 42 3a 80 df fe 3b 1f 6d 40 3a 69 80 fe 3b
+ da cf 3e 3a 23 20 fe 3b d5 53 3d 3a fe c2 fd 3b a6 c1 3b 3a 34 66 fd 3b
+ d0 2c 3a 3a c0 15 fd 3b ca 68 38 3a 0b cf fc 3b 4a 75 36 3a 3f 96 fc 3b
+ de 35 34 3a 80 65 fc 3b 30 f4 31 3a db 45 fc 3b f9 99 2f 3a f2 30 fc 3b
+ 33 3a 2d 3a 0a 29 fc 3b f2 b1 2a 3a 7c 25 fc 3b 2b 32 28 3a f2 2d fc 3b
+ 5f 97 25 3a 5a 3b fc 3b 90 f2 22 3a ea 4f fc 3b 4b 1b 20 3a 73 64 fc 3b
+ b0 05 1d 3a b6 88 fc 3b 6f 8d 19 3a d4 b6 fc 3b df a7 15 3a 94 f2 fc 3b
+ 0b 4f 11 3a 32 33 fd 3b bb c0 0c 3a c9 88 fd 3b 1a fa 07 3a 65 ea fd 3b
+ 24 06 03 3a d9 5b fe 3b 7c a8 fb 39 75 d0 fe 3b 6d 1f f1 39 02 4e ff 3b
+ 95 44 e6 39 e8 c8 ff 3b cd 2a db 39 b7 20 00 3c bb 97 cf 39 4c 57 00 3c
+ 3a 30 c3 39 49 8f 00 3c a0 af b5 39 00 c5 00 3c 92 e4 a6 39 66 f9 00 3c
+ 83 da 96 39 44 28 01 3c ca 85 85 39 66 5b 01 3c 00 0b 66 39 4e 8e 01 3c
+ 2a bf 3e 39 1e c3 01 3c 7e 9d 15 39 02 f3 01 3c 89 a8 d5 38 f6 1e 02 3c
+ c8 75 7b 38 f7 3f 02 3c ad a9 8e 37 e8 54 02 3c 08 e9 dd b7 97 59 02 3c
+ 5a ce 94 b8 64 52 02 3c 51 bf f3 b8 c4 3b 02 3c 74 46 2a b9 29 16 02 3c
+ e7 38 5b b9 ca de 01 3c 8b 5f 87 b9 d7 9c 01 3c 9a 25 a2 b9 97 4d 01 3c
+ 89 15 be b9 fa f1 00 3c 58 80 da b9 38 87 00 3c 2a e3 f7 b9 57 12 00 3c
+ bf bc 0a ba 0d 1e ff 3b 57 a0 19 ba 35 fa fd 3b 0c 32 28 ba 61 b1 fc 3b
+ ff a4 36 ba 54 3d fb 3b 87 9c 44 ba 7a 97 f9 3b ee 18 52 ba 07 c0 f7 3b
+ 6b d5 5e ba 94 b8 f5 3b 7e 7e 6b ba 2a 7b f3 3b d1 d8 77 ba 65 0d f1 3b
+ 5f 0a 82 ba 3c 72 ee 3b 40 ea 87 ba 01 b7 eb 3b 57 cb 8d ba 44 e1 e8 3b
+ 07 7d 93 ba e4 fe e5 3b 69 11 99 ba 94 17 e3 3b 87 52 9e ba 69 35 e0 3b
+ 3a 6b a3 ba c6 46 dd 3b 86 2c a8 ba 50 55 da 3b b9 a2 ac ba 7a 61 d7 3b
+ 4b a9 b0 ba 39 79 d4 3b 40 93 b4 ba ab 81 d1 3b cb 42 b8 ba d9 8a ce 3b
+ 40 d4 bb ba d9 91 cb 3b f6 1d bf ba 05 ad c8 3b 03 5d c2 ba a8 cb c5 3b
+ 54 68 c5 ba 44 05 c3 3b
+ 97 ad 6d 3b c9 60 22 3c dd 89 6c 3b 14 29 22 3c dd 63 6b 3b c5 f0 21 3c
+ db 3c 6a 3b 63 b8 21 3c 75 15 69 3b 11 80 21 3c ce ee 67 3b 2c 48 21 3c
+ 4a c8 66 3b a0 10 21 3c 74 a4 65 3b ef d9 20 3c 27 83 64 3b f7 a3 20 3c
+ 08 66 63 3b fc 6e 20 3c 90 4c 62 3b d9 3a 20 3c 5c 38 61 3b c6 07 20 3c
+ 5b 28 60 3b 8d d5 1f 3c 8a 1c 5f 3b 0d a4 1f 3c 0c 14 5e 3b 17 73 1f 3c
+ 27 0e 5d 3b 65 42 1f 3c 09 0a 5c 3b cc 11 1f 3c 53 06 5b 3b 24 e1 1e 3c
+ cd 02 5a 3b 84 b0 1e 3c c3 fd 58 3b c9 7f 1e 3c e8 f6 57 3b e5 4e 1e 3c
+ ed ed 56 3b c2 1d 1e 3c 29 e4 55 3b 91 ec 1d 3c b3 d9 54 3b 3b bb 1d 3c
+ a3 ce 53 3b c0 89 1d 3c 98 c2 52 3b f2 57 1d 3c 79 b6 51 3b 08 26 1d 3c
+ 69 a9 50 3b 9e f3 1c 3c 9c 9b 4f 3b c2 c0 1c 3c ba 8b 4e 3b 2e 8d 1c 3c
+ a4 7a 4d 3b 19 59 1c 3c 86 65 4c 3b 22 24 1c 3c b9 4c 4b 3b 6b ee 1b 3c
+ 26 2f 4a 3b d1 b7 1b 3c 09 0e 49 3b 99 80 1b 3c 56 e8 47 3b 9c 48 1b 3c
+ e5 be 46 3b 10 10 1b 3c cc 91 45 3b dc d6 1a 3c 23 62 44 3b 1b 9d 1a 3c
+ 06 30 43 3b 97 62 1a 3c 60 fc 41 3b 79 27 1a 3c 26 c7 40 3b ce eb 19 3c
+ 75 90 3f 3b af af 19 3c 41 57 3e 3b 1f 73 19 3c d4 1b 3d 3b 33 36 19 3c
+ cb de 3b 3b 1b f9 18 3c 91 a0 3a 3b e0 bb 18 3c 8a 61 39 3b a4 7e 18 3c
+ b8 21 38 3b 58 41 18 3c f6 e1 36 3b 17 04 18 3c 53 a2 35 3b 10 c7 17 3c
+ e7 62 34 3b bf 89 17 3c 81 23 33 3b 24 4c 17 3c e5 e3 31 3b bd 0d 17 3c
+ 66 a4 30 3b 54 ce 16 3c e0 60 2f 3b d9 8c 16 3c a6 19 2e 3b a1 49 16 3c
+ 88 cc 2c 3b 69 04 16 3c 4e 78 2b 3b 22 bd 15 3c d9 19 2a 3b 90 73 15 3c

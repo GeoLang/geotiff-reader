@@ -1,0 +1,25 @@
+/usr/share/proj/dk_sdfi_s45b_2022.tif:
+Magic: 0x4949 <little-endian> Version: 0x2a <ClassicTIFF>
+Directory 0: offset 78024 (0x130c8) next 0 (0)
+ImageWidth (256) SHORT (3) 1<157>
+ImageLength (257) SHORT (3) 1<71>
+BitsPerSample (258) SHORT (3) 2<32 32>
+Compression (259) SHORT (3) 1<8>
+Photometric (262) SHORT (3) 1<1>
+ImageDescription (270) ASCII (2) 63<Transformation grid from ...>
+StripOffsets (273) LONG (4) 12<1091 7498 13918 20344 26755 33125 39550 45968 52384 58772 65153 71509>
+SamplesPerPixel (277) SHORT (3) 1<2>
+RowsPerStrip (278) SHORT (3) 1<6>
+StripByteCounts (279) LONG (4) 12<6407 6420 6426 6411 6370 6425 6418 6416 6388 6381 6356 5303>
+PlanarConfig (284) SHORT (3) 1<1>
+DateTime (306) ASCII (2) 20<2023:05:24 12:11:02\0>
+Predictor (317) SHORT (3) 1<2>
+ExtraSamples (338) SHORT (3) 1<0>
+SampleFormat (339) SHORT (3) 2<3 3>
+Copyright (33432) ASCII (2) 59<Danish Agency for Data S ...>
+33550 (0x830e) DOUBLE (12) 3<0.005 0.005 0>
+33922 (0x8482) DOUBLE (12) 6<0 0 0 14.58 55.33 0>
+34735 (0x87af) SHORT (3) 32<1 1 0 7 1024 0 1 2 1025 0 1 2 2048 0 1 4258 2049 34737 7 0 2054 0 1 9102 ...>
+34736 (0x87b0) DOUBLE (12) 3<0 298.257 6.37814e+06>
+34737 (0x87b1) ASCII (2) 8<ETRS89|\0>
+GDALMetadata (42112) ASCII (2) 587<<GDALMetadata>\n  <Item n ...>

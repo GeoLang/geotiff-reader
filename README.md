@@ -1,0 +1,47 @@
+# geotiff-reader
+
+[![CI](https://github.com/GeoLang/geotiff-reader/actions/workflows/ci.yml/badge.svg)](https://github.com/GeoLang/geotiff-reader/actions)
+[![License: MPL-2.0](https://img.shields.io/badge/License-MPL--2.0-brightgreen.svg)](LICENSE)
+
+TIFF, BigTIFF, GeoTIFF and Cloud Optimized GeoTIFF reader in pure Rust. It fetches only the byte ranges a read needs, so a source backed by HTTP `Range` requests reads a remote file without downloading it. It builds for `wasm32-unknown-unknown` with default features.
+
+## What it reads
+
+- Classic TIFF and BigTIFF, little-endian
+- Tiles or strips, pixel- or band-interleaved (PlanarConfiguration 1 or 2)
+- Uncompressed, LZW, deflate, ZSTD, JPEG and WebP blocks
+- Horizontal (2) predictor on samples of any format, as libtiff applies it, and floating-point (3) predictor
+- u8, i8, u16, i16, u32, i32, f32 and f64 samples
+- GDAL_NODATA, the TIFF ColorMap and GDAL transparency mask IFDs
+- Overview IFDs, with or without their own ModelPixelScale
+- Every GeoKey with its GeoDoubleParams and GeoAsciiParams values, ModelPixelScale, ModelTiepoint, ModelTransformation and GDAL_METADATA
+
+GDAL_NODATA on a float32 band is narrowed to float, as GDAL and PROJ read it. GDAL_METADATA items read as GDAL loads them: values have XML entities decoded twice, attributes once, and an item with no text is left out.
+
+JPEG covers 8 bit greyscale, RGB and YCbCr, and YCbCr reads as RGB the way GDAL returns it. By default it decodes through the pure Rust zune-jpeg, whose YCbCr upsampling and colour conversion differ from GDAL's by a few levels. The `turbojpeg` feature decodes through libjpeg-turbo with fancy upsampling and the accurate integer DCT, as GDAL does. It builds libjpeg-turbo from source, so it needs cmake and a C compiler, plus nasm on x86_64. WebP covers lossy and lossless 3 or 4 band files.
+
+Big-endian TIFF and writing are not supported.
+
+## API
+
+- `CogReader::open(source)` reads every IFD header and treats the IFDs as one image and its overviews. `levels()` lists each level's size, tiles, pixel size and sample layout, `meta()` gives the origin, pixel size and GeoKeys, and `select_level(pixel_width)` picks the coarsest level at least as fine as a target.
+- `read_window(level, col0, row0, cols, rows)` returns one band as `Vec<f64>`, `read_window_bands` returns one `Vec<f64>` per band, and both give NaN for nodata, masked pixels and pixels outside the image. `read_window_typed` returns one `TypedSamples` per band in the file's sample type with every sample as stored, nodata included, and `TypedSamples::widened` widens them to `f64` unchanged. Tiles with no bytes read as nodata, or zero without one, as GDAL fills them. Masked pixels and pixels outside the image read as nodata, or without one as NaN for floats and zero for integers. A typed read of an integer level with a mask and no nodata is an error.
+- `GeoTiffDirectories::open(source)` reads every IFD as a `GeoTiffDirectory` with its own georeferencing, NewSubfileType and GDAL_METADATA items, for files such as PROJ's datum shift grids where later IFDs are subgrids. `read_window_typed(ifd, ...)` reads any IFD.
+- `RangeRead` is the byte source. `std::fs::File` and `&[u8]` implement it. Override `read_ranges` to fetch the tiles of one window concurrently.
+- `read_geotiff_bands(bytes)` reads an uncompressed, pixel-interleaved GeoTIFF held in memory.
+
+```rust
+use geotiff_reader::CogReader;
+
+let reader = CogReader::open(std::fs::File::open("dem.tif")?)?;
+let level = reader.select_level(30.0);
+let window = reader.read_window(level, 0, 0, 256, 256)?;
+let meta = reader.meta();
+println!("origin {} {}, epsg {:?}", meta.origin_x, meta.origin_y, meta.geo_keys.epsg());
+```
+
+`cargo run --example geotiff_directories -- file.tif` prints each IFD's fields, its GDAL_METADATA items with the name and value as JSON strings, and per band the checksum `gdalinfo -checksum GTIFF_DIR:n:file.tif` prints. Float32 nodata prints with the fewest digits that read back as the same float, as gdalinfo prints it.
+
+## License
+
+MPL-2.0, see [LICENSE](LICENSE). The PROJ grid fixtures under `tests/fixtures/proj_grids` carry their own licences, listed in the README there.

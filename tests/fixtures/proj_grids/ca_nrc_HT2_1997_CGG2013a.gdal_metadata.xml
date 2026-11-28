@@ -1,0 +1,10 @@
+<GDALMetadata>
+  <Item name="area_of_use">Canada</Item>
+  <Item name="source_crs_epsg_code">5713</Item>
+  <Item name="target_crs_epsg_code">20035</Item>
+  <Item name="TYPE">VERTICAL_OFFSET_VERTICAL_TO_VERTICAL</Item>
+  <Item name="OFFSET" sample="0" role="offset">0</Item>
+  <Item name="SCALE" sample="0" role="scale">0.00100000000000000002</Item>
+  <Item name="UNITTYPE" sample="0" role="unittype">metre</Item>
+  <Item name="DESCRIPTION" sample="0" role="description">vertical_offset</Item>
+</GDALMetadata>

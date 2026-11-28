@@ -1,0 +1,185 @@
+{
+  "description":"GTIFF_DIR:1:/usr/share/proj/fr_ign_ggker08v2.tif",
+  "driverShortName":"GTiff",
+  "driverLongName":"GeoTIFF",
+  "files":[
+    "/usr/share/proj/fr_ign_ggker08v2.tif"
+  ],
+  "size":[
+    241,
+    151
+  ],
+  "coordinateSystem":{
+    "wkt":"GEOGCRS[\"RGTAAF07\",\n    DATUM[\"Reseau Geodesique des Terres Australes et Antarctiques Francaises 2007\",\n        ELLIPSOID[\"GRS 1980\",6378137,298.257222101,\n            LENGTHUNIT[\"metre\",1]]],\n    PRIMEM[\"Greenwich\",0,\n        ANGLEUNIT[\"degree\",0.0174532925199433]],\n    CS[ellipsoidal,3],\n        AXIS[\"geodetic latitude (Lat)\",north,\n            ORDER[1],\n            ANGLEUNIT[\"degree\",0.0174532925199433]],\n        AXIS[\"geodetic longitude (Lon)\",east,\n            ORDER[2],\n            ANGLEUNIT[\"degree\",0.0174532925199433]],\n        AXIS[\"ellipsoidal height (h)\",up,\n            ORDER[3],\n            LENGTHUNIT[\"metre\",1]],\n    USAGE[\n        SCOPE[\"Geodesy; air, land and sea navigation and safety of life purposes.\"],\n        AREA[\"French Southern Territories - onshore and offshore: Amsterdam and St Paul, Crozet, Europa and Kerguelen. Antarctica - Adelie Land coastal area.\"],\n        BBOX[-67.13,37.98,-20.91,142]],\n    ID[\"EPSG\",7072],\n    REMARK[\"See CRS code 7087 for alternate system with horizontal axes reversed used by IGN for GIS purposes.\"]]",
+    "dataAxisToSRSAxisMapping":[
+      2,
+      1,
+      3
+    ]
+  },
+  "geoTransform":[
+    66.99166666666666,
+    0.0166666666666667,
+    0.0,
+    -47.9916666666666671,
+    0.0,
+    -0.0166666666666667
+  ],
+  "metadata":{
+    "":{
+      "TIFFTAG_IMAGEDESCRIPTION":"RGTAAF07 (EPSG:7072) to IGN 1962 (KERGUELEN) (IGNF:KERG62). Converted from ggker08v2.gtx (last modified at 2018/11/19)",
+      "TIFFTAG_DATETIME":"2019:12:27 00:00:00",
+      "TIFFTAG_COPYRIGHT":"Derived from work by IGN France. Open License https://www.etalab.gouv.fr/wp-content/uploads/2014/05/Open_Licence.pdf",
+      "area_of_use":"France - Kerguelen",
+      "target_crs_wkt":"VERTCRS[\"IGN 1962 (KERGUELEN)\",VDATUM[\"IGN 1962 (KERGUELEN)\"],CS[vertical,1],AXIS[\"gravity-related height (H)\",up,LENGTHUNIT[\"metre\",1]],USAGE[SCOPE[\"unknown\"],AREA[\"KERGUELEN\"],BBOX[-50.5,67,-48,71]],ID[\"IGNF\",\"KERG62\"]]",
+      "TYPE":"VERTICAL_OFFSET_GEOGRAPHIC_TO_VERTICAL",
+      "AREA_OR_POINT":"Point"
+    },
+    "IMAGE_STRUCTURE":{
+      "COMPRESSION":"DEFLATE",
+      "INTERLEAVE":"BAND",
+      "PREDICTOR":"3"
+    }
+  },
+  "cornerCoordinates":{
+    "upperLeft":[
+      66.9916667,
+      -47.9916667
+    ],
+    "lowerLeft":[
+      66.9916667,
+      -50.5083333
+    ],
+    "lowerRight":[
+      71.0083333,
+      -50.5083333
+    ],
+    "upperRight":[
+      71.0083333,
+      -47.9916667
+    ],
+    "center":[
+      69.0,
+      -49.25
+    ]
+  },
+  "wgs84Extent":{
+    "type":"Polygon",
+    "coordinates":[
+      [
+        [
+          66.9916667,
+          -47.9916667
+        ],
+        [
+          66.9916667,
+          -50.5083333
+        ],
+        [
+          71.0083333,
+          -50.5083333
+        ],
+        [
+          71.0083333,
+          -47.9916667
+        ],
+        [
+          66.9916667,
+          -47.9916667
+        ]
+      ]
+    ]
+  },
+  "bands":[
+    {
+      "band":1,
+      "block":[
+        241,
+        151
+      ],
+      "type":"Float32",
+      "colorInterpretation":"Gray",
+      "description":"geoid_undulation",
+      "unit":"metre",
+      "metadata":{}
+    }
+  ],
+  "stac":{
+    "proj:shape":[
+      151,
+      241
+    ],
+    "proj:wkt2":"GEOGCRS[\"RGTAAF07\",\n    DATUM[\"Reseau Geodesique des Terres Australes et Antarctiques Francaises 2007\",\n        ELLIPSOID[\"GRS 1980\",6378137,298.257222101,\n            LENGTHUNIT[\"metre\",1]]],\n    PRIMEM[\"Greenwich\",0,\n        ANGLEUNIT[\"degree\",0.0174532925199433]],\n    CS[ellipsoidal,3],\n        AXIS[\"geodetic latitude (Lat)\",north,\n            ORDER[1],\n            ANGLEUNIT[\"degree\",0.0174532925199433]],\n        AXIS[\"geodetic longitude (Lon)\",east,\n            ORDER[2],\n            ANGLEUNIT[\"degree\",0.0174532925199433]],\n        AXIS[\"ellipsoidal height (h)\",up,\n            ORDER[3],\n            LENGTHUNIT[\"metre\",1]],\n    USAGE[\n        SCOPE[\"Geodesy; air, land and sea navigation and safety of life purposes.\"],\n        AREA[\"French Southern Territories - onshore and offshore: Amsterdam and St Paul, Crozet, Europa and Kerguelen. Antarctica - Adelie Land coastal area.\"],\n        BBOX[-67.13,37.98,-20.91,142]],\n    ID[\"EPSG\",7072],\n    REMARK[\"See CRS code 7087 for alternate system with horizontal axes reversed used by IGN for GIS purposes.\"]]",
+    "proj:epsg":7072,
+    "proj:projjson":{
+      "$schema":"https://proj.org/schemas/v0.7/projjson.schema.json",
+      "type":"GeographicCRS",
+      "name":"RGTAAF07",
+      "datum":{
+        "type":"GeodeticReferenceFrame",
+        "name":"Reseau Geodesique des Terres Australes et Antarctiques Francaises 2007",
+        "ellipsoid":{
+          "name":"GRS 1980",
+          "semi_major_axis":6378137,
+          "inverse_flattening":298.257222101
+        }
+      },
+      "coordinate_system":{
+        "subtype":"ellipsoidal",
+        "axis":[
+          {
+            "name":"Geodetic latitude",
+            "abbreviation":"Lat",
+            "direction":"north",
+            "unit":"degree"
+          },
+          {
+            "name":"Geodetic longitude",
+            "abbreviation":"Lon",
+            "direction":"east",
+            "unit":"degree"
+          },
+          {
+            "name":"Ellipsoidal height",
+            "abbreviation":"h",
+            "direction":"up",
+            "unit":"metre"
+          }
+        ]
+      },
+      "scope":"Geodesy; air, land and sea navigation and safety of life purposes.",
+      "area":"French Southern Territories - onshore and offshore: Amsterdam and St Paul, Crozet, Europa and Kerguelen. Antarctica - Adelie Land coastal area.",
+      "bbox":{
+        "south_latitude":-67.13,
+        "west_longitude":37.98,
+        "north_latitude":-20.91,
+        "east_longitude":142
+      },
+      "id":{
+        "authority":"EPSG",
+        "code":7072
+      },
+      "remarks":"See CRS code 7087 for alternate system with horizontal axes reversed used by IGN for GIS purposes."
+    },
+    "proj:transform":[
+      0.0166666666666667,
+      0.0,
+      66.99166666666666,
+      0.0,
+      -0.0166666666666667,
+      -47.9916666666666671
+    ],
+    "raster:bands":[
+      {
+        "data_type":"float32",
+        "unit":"metre"
+      }
+    ],
+    "eo:bands":[
+      {
+        "name":"b1",
+        "description":"geoid_undulation"
+      }
+    ]
+  }
+}
