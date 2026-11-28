@@ -94,7 +94,7 @@ impl GeoKeyDirectory {
             Error::Format("GeoKeyDirectory is shorter than its four-short header".into())
         })? as usize;
         let entries = shorts.get(4..4 + key_count * 4).ok_or_else(|| {
-            Error::Format(format!(
+            Error::Unsupported(format!(
                 "GeoKeyDirectory lists {key_count} keys in {} shorts",
                 shorts.len()
             ))
@@ -104,7 +104,7 @@ impl GeoKeyDirectory {
             .map(|entry| {
                 let (id, location, count, offset) = (entry[0], entry[1], entry[2], entry[3]);
                 let outside = |tag: &str| {
-                    Error::Format(format!(
+                    Error::Unsupported(format!(
                         "geokey {id} points at {count} values from {offset} past the end of {tag}"
                     ))
                 };
@@ -135,7 +135,7 @@ impl GeoKeyDirectory {
                         GeoKeyValue::Ascii(text.iter().map(|&b| char::from(b)).collect())
                     }
                     other => {
-                        return Err(Error::Format(format!(
+                        return Err(Error::Unsupported(format!(
                             "geokey {id} is stored in tiff tag {other}, and geotiff-reader reads geokeys \
                              stored in the directory, GeoDoubleParams and GeoAsciiParams"
                         )));

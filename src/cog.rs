@@ -15,12 +15,30 @@ pub trait RangeRead {
     }
 }
 
+fn checked_range(offset: u64, len: u64, data_len: u64) -> Result<std::ops::Range<u64>, Error> {
+    offset
+        .checked_add(len)
+        .filter(|&end| end <= data_len)
+        .map(|end| offset..end)
+        .ok_or_else(|| {
+            Error::Format(format!(
+                "range of {len} bytes from {offset} beyond end of data ({data_len} bytes)"
+            ))
+        })
+}
+
+#[cfg(any(unix, windows))]
+fn zeroed_file_buffer(file: &std::fs::File, offset: u64, len: u64) -> Result<Vec<u8>, Error> {
+    checked_range(offset, len, file.metadata()?.len())?;
+    Ok(vec![0u8; len as usize])
+}
+
 #[cfg(any(unix, windows))]
 impl RangeRead for std::fs::File {
     #[cfg(unix)]
     fn read_range(&self, offset: u64, len: u64) -> Result<Vec<u8>, Error> {
         use std::os::unix::fs::FileExt;
-        let mut buf = vec![0u8; len as usize];
+        let mut buf = zeroed_file_buffer(self, offset, len)?;
         self.read_exact_at(&mut buf, offset)?;
         Ok(buf)
     }
@@ -28,7 +46,7 @@ impl RangeRead for std::fs::File {
     #[cfg(windows)]
     fn read_range(&self, offset: u64, len: u64) -> Result<Vec<u8>, Error> {
         use std::os::windows::fs::FileExt;
-        let mut buf = vec![0u8; len as usize];
+        let mut buf = zeroed_file_buffer(self, offset, len)?;
         let mut filled = 0;
         while filled < buf.len() {
             let read = self.seek_read(&mut buf[filled..], offset + filled as u64)?;
@@ -43,17 +61,8 @@ impl RangeRead for std::fs::File {
 
 impl RangeRead for &[u8] {
     fn read_range(&self, offset: u64, len: u64) -> Result<Vec<u8>, Error> {
-        let end = offset.checked_add(len);
-        let range = end
-            .filter(|&end| end <= self.len() as u64)
-            .map(|end| offset as usize..end as usize);
-        let Some(range) = range else {
-            return Err(Error::Format(format!(
-                "range of {len} bytes from {offset} beyond end of data ({} bytes)",
-                self.len()
-            )));
-        };
-        Ok(self[range].to_vec())
+        let range = checked_range(offset, len, self.len() as u64)?;
+        Ok(self[range.start as usize..range.end as usize].to_vec())
     }
 }
 
@@ -189,7 +198,7 @@ impl IfdEntry {
             3 => Ok(2),
             4 => Ok(4),
             16 => Ok(8),
-            other => Err(Error::Format(format!(
+            other => Err(Error::Unsupported(format!(
                 "tag {} has tiff type {other}, expected SHORT, LONG or LONG8",
                 self.tag
             ))),
@@ -217,8 +226,16 @@ impl Ifd {
                 "ifd at byte {at} lists {count} entries, and libtiff reads at most 4096"
             )));
         }
-        let block = source.read_range(at + count_bytes, count * entry_bytes + next_bytes)?;
-        let (listed, next) = block.split_at((count * entry_bytes) as usize);
+        let listed_bytes = count * entry_bytes;
+        let (listed, next) = match source.read_range(at + count_bytes, listed_bytes + next_bytes) {
+            Ok(mut block) => {
+                let next = little_endian(&block.split_off(listed_bytes as usize));
+                (block, next)
+            }
+            Err(Error::Io(err)) => return Err(Error::Io(err)),
+            // libtiff TIFFFetchDirectory reads an ifd whose next ifd offset is cut off by the end of the file as the last ifd
+            Err(_) => (source.read_range(at + count_bytes, listed_bytes)?, 0),
+        };
         let entries = listed
             .chunks_exact(entry_bytes as usize)
             .map(|entry| {
@@ -237,7 +254,7 @@ impl Ifd {
                 }
             })
             .collect();
-        Ok((Ifd { entries, bigtiff }, little_endian(next)))
+        Ok((Ifd { entries, bigtiff }, next))
     }
 
     fn entry(&self, tag: u16) -> Option<&IfdEntry> {
@@ -252,7 +269,7 @@ impl Ifd {
             4 | 9 | 11 | 13 => 4,
             5 | 10 | 12 | 16 | 17 | 18 => 8,
             other => {
-                return Err(Error::Format(format!(
+                return Err(Error::Unsupported(format!(
                     "tag {} has unknown tiff type {other}",
                     entry.tag
                 )));
@@ -288,7 +305,7 @@ impl Ifd {
             return Ok(default);
         };
         if entry.count != 1 {
-            return Err(Error::Format(format!(
+            return Err(Error::Unsupported(format!(
                 "tag {tag} holds {} values, and CogReader reads one",
                 entry.count
             )));
@@ -560,41 +577,65 @@ fn pixel_interleaved<T: Copy>(mut planes: Vec<Vec<T>>) -> Vec<T> {
 // libtiff reads at most TIFF_MAX_DIR_COUNT directories
 const MAX_IFDS: usize = 1_048_576;
 
-fn read_ifds<R: RangeRead>(source: &R) -> Result<Vec<Ifd>, Error> {
-    let header = source.read_range(0, 8)?;
-    if &header[0..2] != b"II" {
-        return Err(Error::Format("not a little-endian tiff".into()));
+struct IfdChain<'a, R: RangeRead> {
+    source: &'a R,
+    bigtiff: bool,
+    next_ifd_offset: u64,
+    visited: std::collections::HashSet<u64>,
+}
+
+impl<'a, R: RangeRead> IfdChain<'a, R> {
+    fn open(source: &'a R) -> Result<Self, Error> {
+        let header = source.read_range(0, 8)?;
+        if &header[0..2] != b"II" {
+            return Err(Error::Format("not a little-endian tiff".into()));
+        }
+        let (bigtiff, next_ifd_offset) = match u16::from_le_bytes([header[2], header[3]]) {
+            42 => (false, little_endian(&header[4..8])),
+            // bigtiff follows version 43 with offset size 8, a zero pad and an 8 byte first ifd offset
+            43 if header[4..8] == [8, 0, 0, 0] => (true, little_endian(&source.read_range(8, 8)?)),
+            version => {
+                return Err(Error::Format(format!(
+                    "tiff version {version} with offset size {}, and geotiff-reader reads classic \
+                     tiff (42) and BigTIFF (43) with 8 byte offsets",
+                    u16::from_le_bytes([header[4], header[5]])
+                )));
+            }
+        };
+        Ok(IfdChain {
+            source,
+            bigtiff,
+            next_ifd_offset,
+            visited: std::collections::HashSet::new(),
+        })
     }
-    let (bigtiff, mut next) = match u16::from_le_bytes([header[2], header[3]]) {
-        42 => (false, little_endian(&header[4..8])),
-        // bigtiff follows version 43 with offset size 8, a zero pad and an 8 byte first ifd offset
-        43 if header[4..8] == [8, 0, 0, 0] => (true, little_endian(&source.read_range(8, 8)?)),
-        version => {
-            return Err(Error::Format(format!(
-                "tiff version {version} with offset size {}, and geotiff-reader reads classic \
-                 tiff (42) and BigTIFF (43) with 8 byte offsets",
-                u16::from_le_bytes([header[4], header[5]])
-            )));
+}
+
+impl<R: RangeRead> Iterator for IfdChain<'_, R> {
+    type Item = Result<Ifd, Error>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.next_ifd_offset == 0 {
+            return None;
         }
-    };
-    let mut ifds = Vec::new();
-    let mut visited = std::collections::HashSet::new();
-    while next != 0 {
-        if !visited.insert(next) {
-            return Err(Error::Format(format!(
-                "ifd chain returns to the ifd at byte {next}"
-            )));
+        let at = std::mem::take(&mut self.next_ifd_offset);
+        if !self.visited.insert(at) {
+            return Some(Err(Error::Format(format!(
+                "ifd chain returns to the ifd at byte {at}"
+            ))));
         }
-        if ifds.len() == MAX_IFDS {
-            return Err(Error::Format(format!(
+        if self.visited.len() > MAX_IFDS {
+            return Some(Err(Error::Format(format!(
                 "tiff chains more than {MAX_IFDS} ifds, the most libtiff reads"
-            )));
+            ))));
         }
-        let (ifd, following) = Ifd::read(source, next, bigtiff)?;
-        ifds.push(ifd);
-        next = following;
+        let (ifd, following) = match Ifd::read(self.source, at, self.bigtiff) {
+            Ok(read) => read,
+            Err(err) => return Some(Err(err)),
+        };
+        self.next_ifd_offset = following;
+        Some(Ok(ifd))
     }
-    Ok(ifds)
 }
 
 impl<R: RangeRead> CogReader<R> {
@@ -602,7 +643,8 @@ impl<R: RangeRead> CogReader<R> {
         let mut levels = Vec::new();
         let mut masks = Vec::new();
         let mut meta: Option<GeoTiffMetadata> = None;
-        for ifd in read_ifds(&source)? {
+        for ifd in IfdChain::open(&source)? {
+            let ifd = ifd?;
             // tiff NewSubfileType bit 2 marks transparency masks
             if ifd.integer(254, 0)? & 4 != 0 {
                 masks.push(parse_mask_ifd(&source, &ifd)?);
@@ -1065,7 +1107,7 @@ fn copy_tile<T: Copy>(
 fn color_map_entries(values: &[u64], bits: u32) -> Result<Vec<[u16; 3]>, Error> {
     // tiff 6.0 ColorMap holds 3 * 2^BitsPerSample shorts
     if bits > 16 || values.len() as u64 != 3u64 << bits {
-        return Err(Error::Format(format!(
+        return Err(Error::Unsupported(format!(
             "ColorMap has {} values, and a {bits} bit palette needs three per sample value",
             values.len()
         )));
@@ -1091,7 +1133,7 @@ fn jpeg_blocks<R: RangeRead>(
     band_interleaved: bool,
 ) -> Result<JpegBlocks, Error> {
     if ifd.entry(262).is_none() {
-        return Err(Error::Format(
+        return Err(Error::Unsupported(
             "jpeg ifd has no PhotometricInterpretation".into(),
         ));
     }
@@ -1103,7 +1145,7 @@ fn jpeg_blocks<R: RangeRead>(
         (3, 6, false) => JpegColour::YCbCr,
         (3, 2, false) => JpegColour::Rgb,
         _ => {
-            return Err(Error::Format(format!(
+            return Err(Error::Unsupported(format!(
                 "jpeg compression with {samples} samples per pixel, PhotometricInterpretation \
                  {photometric} and band interleaving {band_interleaved}, and CogReader reads \
                  jpeg greyscale, RGB or YCbCr with 3 pixel-interleaved samples, or \
@@ -1120,7 +1162,7 @@ fn jpeg_blocks<R: RangeRead>(
     let mut tables = ifd.bytes(source, entry)?;
     // jpeg SOI and EOI markers
     if !tables.starts_with(&[0xFF, 0xD8]) || !tables.ends_with(&[0xFF, 0xD9]) {
-        return Err(Error::Format(
+        return Err(Error::Unsupported(
             "JPEGTables does not run from an SOI to an EOI marker".into(),
         ));
     }
@@ -1182,6 +1224,11 @@ fn parse_ifd<R: RangeRead>(
     Ok((parse_layout(source, ifd, pixel_size)?, meta))
 }
 
+// libtiff _TIFFBuiltinCODECS lists these codecs, and geotiff-reader decodes none of them
+const LIBTIFF_CODECS_GEOTIFF_READER_LACKS: [u64; 14] = [
+    2, 3, 4, 32766, 32771, 32773, 32809, 32909, 32946, 34661, 34676, 34677, 34887, 34925,
+];
+
 fn parse_layout<R: RangeRead>(
     source: &R,
     ifd: &Ifd,
@@ -1241,10 +1288,18 @@ fn parse_layout<R: RangeRead>(
         )));
     }
     if !matches!(compression, 1 | 5 | 7 | 8 | 50000 | 50001) {
-        return Err(Error::Format(format!(
+        let message = format!(
             "compression {compression} not supported, only uncompressed (1), lzw (5), jpeg (7), \
              deflate (8), zstd (50000) and webp (50001)"
-        )));
+        );
+        // proj nextGrid refuses old-style jpeg (6) and codecs missing from libtiff _TIFFBuiltinCODECS
+        return Err(
+            if LIBTIFF_CODECS_GEOTIFF_READER_LACKS.contains(&compression) {
+                Error::Unsupported(message)
+            } else {
+                Error::Format(message)
+            },
+        );
     }
     if samples == 0 {
         return Err(Error::Format("SamplesPerPixel is 0".into()));
@@ -1262,20 +1317,20 @@ fn parse_layout<R: RangeRead>(
     };
     if let Some(codec) = image_codec {
         if (format, bits) != (1, 8) {
-            return Err(Error::Format(format!(
+            return Err(Error::Unsupported(format!(
                 "{codec} compression with {bits} bit samples of format {format}, and CogReader \
                  reads jpeg and webp of 8 bit unsigned samples only"
             )));
         }
         if predictor != 1 {
-            return Err(Error::Format(format!(
+            return Err(Error::Unsupported(format!(
                 "predictor {predictor} with {codec} compression, and libtiff applies no \
                  predictor to jpeg or webp"
             )));
         }
     }
     if compression == 50001 && (band_interleaved || !matches!(samples, 3 | 4)) {
-        return Err(Error::Format(format!(
+        return Err(Error::Unsupported(format!(
             "webp compression with {samples} samples per pixel and PlanarConfiguration {planar}, \
              and libtiff writes webp with 3 or 4 pixel-interleaved samples"
         )));
@@ -1301,7 +1356,7 @@ fn parse_layout<R: RangeRead>(
         _ => false,
     };
     if !predictor_ok {
-        return Err(Error::Format(format!(
+        return Err(Error::Unsupported(format!(
             "predictor {predictor} not supported for sample format {format}"
         )));
     }
@@ -1359,7 +1414,7 @@ fn parse_layout<R: RangeRead>(
         )));
     };
     if tile_offsets.len() != expected_tiles || tile_byte_counts.len() != expected_tiles {
-        return Err(Error::Format(format!(
+        return Err(Error::Unsupported(format!(
             "{} block offsets and {} block byte counts do not match image geometry \
              ({expected_tiles} blocks)",
             tile_offsets.len(),
@@ -1427,18 +1482,43 @@ pub struct GeoTiffDirectories<R: RangeRead> {
     directories: Vec<GeoTiffDirectory>,
 }
 
+pub struct DirectoriesBeforeRefusal<R: RangeRead> {
+    pub readable: GeoTiffDirectories<R>,
+    pub refusal: Option<Error>,
+}
+
 impl<R: RangeRead> GeoTiffDirectories<R> {
     pub fn open(source: R) -> Result<Self, Error> {
-        let directories = read_ifds(&source)?
-            .iter()
-            .map(|ifd| read_directory(&source, ifd))
-            .collect::<Result<Vec<_>, _>>()?;
+        let opened = Self::open_before_refusal(source)?;
+        match opened.refusal {
+            Some(refusal) => Err(refusal),
+            None => Ok(opened.readable),
+        }
+    }
+
+    pub fn open_before_refusal(source: R) -> Result<DirectoriesBeforeRefusal<R>, Error> {
+        let mut directories = Vec::new();
+        let mut refusal = None;
+        for ifd in IfdChain::open(&source)? {
+            match ifd.and_then(|ifd| read_directory(&source, &ifd)) {
+                Ok(directory) => directories.push(directory),
+                // proj GTiffHGridShiftSet::open returns the grids read before the first failing nextGrid or TIFFReadDirectory
+                Err(stop @ Error::Format(_)) if !directories.is_empty() => {
+                    refusal = Some(stop);
+                    break;
+                }
+                Err(err) => return Err(err),
+            }
+        }
         if directories.is_empty() {
             return Err(Error::Format("tiff has no ifd".into()));
         }
-        Ok(Self {
-            source,
-            directories,
+        Ok(DirectoriesBeforeRefusal {
+            readable: Self {
+                source,
+                directories,
+            },
+            refusal,
         })
     }
 
@@ -1481,7 +1561,7 @@ fn read_directory<R: RangeRead>(source: &R, ifd: &Ifd) -> Result<GeoTiffDirector
     let tiepoint_values = doubles_tag(source, ifd, 33922)?.unwrap_or_default();
     // geotiff ModelTiepoint lists raster I, J, K and model X, Y, Z for each tiepoint
     if tiepoint_values.len() % 6 != 0 {
-        return Err(Error::Format(format!(
+        return Err(Error::Unsupported(format!(
             "ModelTiepoint holds {} values, and geotiff stores six per tiepoint",
             tiepoint_values.len()
         )));
@@ -1512,8 +1592,9 @@ fn read_directory<R: RangeRead>(source: &R, ifd: &Ifd) -> Result<GeoTiffDirector
              {MAX_BLOCK_BYTES}"
         )));
     }
-    let new_subfile_type = u32::try_from(ifd.integer(254, 0)?)
-        .map_err(|_| Error::Format("NewSubfileType does not fit the 32 bits of a LONG".into()))?;
+    let new_subfile_type = u32::try_from(ifd.integer(254, 0)?).map_err(|_| {
+        Error::Unsupported("NewSubfileType does not fit the 32 bits of a LONG".into())
+    })?;
     let photometric_interpretation = match ifd.entry(262) {
         Some(_) => Some(ifd.integer(262, 0)? as u16),
         None => None,
@@ -1540,7 +1621,7 @@ fn doubles_tag<R: RangeRead>(source: &R, ifd: &Ifd, tag: u16) -> Result<Option<V
         return Ok(None);
     };
     if entry.kind != 12 {
-        return Err(Error::Format(format!(
+        return Err(Error::Unsupported(format!(
             "tag {tag} has tiff type {}, and geotiff stores it as DOUBLE (12)",
             entry.kind
         )));
@@ -1560,7 +1641,7 @@ fn fixed_doubles<const N: usize>(
     values
         .map(|values| {
             <[f64; N]>::try_from(values).map_err(|values| {
-                Error::Format(format!(
+                Error::Unsupported(format!(
                     "{tag_name} holds {} values, and geotiff defines {N}",
                     values.len()
                 ))
@@ -1574,7 +1655,7 @@ fn ascii_tag<R: RangeRead>(source: &R, ifd: &Ifd, tag: u16) -> Result<Option<Str
         return Ok(None);
     };
     if entry.kind != 2 {
-        return Err(Error::Format(format!(
+        return Err(Error::Unsupported(format!(
             "tag {tag} has tiff type {}, and gdal stores it as ASCII (2)",
             entry.kind
         )));
@@ -1586,7 +1667,7 @@ fn ascii_tag<R: RangeRead>(source: &R, ifd: &Ifd, tag: u16) -> Result<Option<Str
     }
     String::from_utf8(bytes)
         .map(Some)
-        .map_err(|_| Error::Format(format!("tag {tag} is not utf-8 text")))
+        .map_err(|_| Error::Unsupported(format!("tag {tag} is not utf-8 text")))
 }
 
 fn xml_unescaped(text: &str) -> Result<String, Error> {
@@ -1643,7 +1724,7 @@ fn xml_unescaped(text: &str) -> Result<String, Error> {
             0 => None,
             0x11_0000.. => Some(char::REPLACEMENT_CHARACTER),
             code => Some(char::from_u32(code).ok_or_else(|| {
-                Error::Format(format!(
+                Error::Unsupported(format!(
                     "GDAL_METADATA references the surrogate code point {code:#x}, which gdal \
                      writes as invalid utf-8"
                 ))
@@ -1663,20 +1744,20 @@ fn gdal_metadata_items(text: &str) -> Result<Vec<GdalMetadataItem>, Error> {
         let item = &rest[start..];
         let tag_end = item
             .find('>')
-            .ok_or_else(|| Error::Format("GDAL_METADATA ends inside an <Item tag".into()))?;
+            .ok_or_else(|| Error::Unsupported("GDAL_METADATA ends inside an <Item tag".into()))?;
         let tag = &item[..tag_end];
         let after_tag = &item[tag_end + 1..];
         let value_end = after_tag.find('<').ok_or_else(|| {
-            Error::Format(format!(
+            Error::Unsupported(format!(
                 "GDAL_METADATA item value has no closing tag: {tag}>"
             ))
         })?;
         let name = item_attribute(tag, "name")?
-            .ok_or_else(|| Error::Format(format!("GDAL_METADATA item has no name: {tag}>")))?;
+            .ok_or_else(|| Error::Unsupported(format!("GDAL_METADATA item has no name: {tag}>")))?;
         let sample = item_attribute(tag, "sample")?
             .map(|sample| {
                 sample.parse::<u32>().map_err(|_| {
-                    Error::Format(format!(
+                    Error::Unsupported(format!(
                         "GDAL_METADATA item {name} has sample {sample:?}, not a band index"
                     ))
                 })
@@ -1710,7 +1791,7 @@ fn item_attribute(tag: &str, attribute: &str) -> Result<Option<String>, Error> {
     };
     let value = &tag[start + marker.len()..];
     let end = value.find('"').ok_or_else(|| {
-        Error::Format(format!(
+        Error::Unsupported(format!(
             "GDAL_METADATA item {attribute} has no closing quote: {tag}>"
         ))
     })?;
@@ -4371,6 +4452,13 @@ mod tests {
             Ok(_) => panic!("a looping ifd chain opened"),
         };
         assert!(err.contains(looping), "{err}");
+        let opened = match GeoTiffDirectories::open_before_refusal(tiff.as_slice()) {
+            Ok(opened) => opened,
+            Err(err) => panic!("{err}"),
+        };
+        assert_eq!(opened.readable.directories().len(), 2);
+        let refusal = opened.refusal.expect("the loop back to ifd 0 is refused");
+        assert!(refusal.to_string().contains(looping), "{refusal}");
 
         let mut crowded = b"II".to_vec();
         push_u16(&mut crowded, 42);

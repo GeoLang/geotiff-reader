@@ -3,8 +3,8 @@ mod error;
 mod geotiff;
 
 pub use cog::{
-    CogLevel, CogReader, GdalMetadataItem, GeoTiffDirectories, GeoTiffDirectory, RangeRead,
-    TypedSamples,
+    CogLevel, CogReader, DirectoriesBeforeRefusal, GdalMetadataItem, GeoTiffDirectories,
+    GeoTiffDirectory, RangeRead, TypedSamples,
 };
 pub use error::Error;
 pub use geotiff::{

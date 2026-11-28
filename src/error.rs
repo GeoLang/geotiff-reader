@@ -5,6 +5,9 @@ pub enum Error {
     #[error("format error: {0}")]
     Format(String),
 
+    #[error("unsupported: {0}")]
+    Unsupported(String),
+
     #[error("invalid input: {0}")]
     InvalidInput(String),
 

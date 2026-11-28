@@ -7,7 +7,14 @@ All notable changes to this project will be documented in this file.
 ### Added
 
 - 2026-11-28: TIFF and GeoTIFF reading moved here from terrano-core: `CogReader`, `GeoTiffDirectories`, `RangeRead`, `read_geotiff_bands` and the GeoKey and sample format types, returning plain `Vec` samples and `TypedSamples`.
+- 2026-11-28: `GeoTiffDirectories::open_before_refusal` returns the IFDs read before the first IFD PROJ also stops at, with that `Error::Format` as the refusal, and raises on IFD 0, `Error::Unsupported` and `Error::Io`, as PROJ opens GeoTIFF grids.
+- 2026-11-28: `Error::Unsupported` for IFDs PROJ may read and geotiff-reader cannot, such as codecs outside its list and GDAL_METADATA it cannot parse.
 
 ### Changed
 
 - 2026-11-28: reads match GDAL on proj-data grids: horizontal differencing (predictor 2) on float samples, GDAL_METADATA values with entities decoded twice and items without text dropped, GDAL_NODATA narrowed to float on float32 bands, and `read_window_typed` and `TypedSamples::widened` returning stored samples with nodata left as stored.
+- 2026-11-28: an IFD whose next IFD offset is cut off by the end of the file reads as the last IFD, as in libtiff, and opens report the first failing IFD in file order.
+
+### Fixed
+
+- 2026-11-28: `File::read_range` raises on a range past the end of the file before allocating it, so a tag counting more bytes than the file holds no longer aborts.
