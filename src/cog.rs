@@ -1,6 +1,6 @@
 use crate::Error;
 use crate::geotiff::{
-    GeoKeyDirectory, GeoTiffMetadata, Sample, SampleFormat, check_nodata, geo_metadata,
+    ByteOrder, GeoKeyDirectory, GeoTiffMetadata, Sample, SampleFormat, check_nodata, geo_metadata,
 };
 use std::io;
 
@@ -87,6 +87,7 @@ pub struct CogLevel {
     striped: bool,
     band_interleaved: bool,
     jpeg: Option<JpegBlocks>,
+    byte_order: ByteOrder,
 }
 
 #[derive(Debug, Clone)]
@@ -177,12 +178,6 @@ pub struct CogReader<R: RangeRead> {
     meta: GeoTiffMetadata,
 }
 
-fn little_endian(bytes: &[u8]) -> u64 {
-    let mut widened = [0u8; 8];
-    widened[..bytes.len()].copy_from_slice(bytes);
-    u64::from_le_bytes(widened)
-}
-
 struct IfdEntry {
     tag: u16,
     kind: u16,
@@ -209,17 +204,23 @@ impl IfdEntry {
 struct Ifd {
     entries: Vec<IfdEntry>,
     bigtiff: bool,
+    byte_order: ByteOrder,
 }
 
 impl Ifd {
-    fn read<R: RangeRead>(source: &R, at: u64, bigtiff: bool) -> Result<(Self, u64), Error> {
+    fn read<R: RangeRead>(
+        source: &R,
+        at: u64,
+        bigtiff: bool,
+        byte_order: ByteOrder,
+    ) -> Result<(Self, u64), Error> {
         // bigtiff counts entries in 8 bytes, takes 20 per entry and 8 for the next ifd offset
         let (count_bytes, entry_bytes, next_bytes) = if bigtiff {
             (8u64, 20u64, 8u64)
         } else {
             (2, 12, 4)
         };
-        let count = little_endian(&source.read_range(at, count_bytes)?);
+        let count = byte_order.unsigned(&source.read_range(at, count_bytes)?);
         // libtiff refuses directories of more than 4096 entries as not a valid ifd offset
         if count > 4096 {
             return Err(Error::Format(format!(
@@ -229,7 +230,7 @@ impl Ifd {
         let listed_bytes = count * entry_bytes;
         let (listed, next) = match source.read_range(at + count_bytes, listed_bytes + next_bytes) {
             Ok(mut block) => {
-                let next = little_endian(&block.split_off(listed_bytes as usize));
+                let next = byte_order.unsigned(&block.split_off(listed_bytes as usize));
                 (block, next)
             }
             Err(Error::Io(err)) => return Err(Error::Io(err)),
@@ -247,14 +248,21 @@ impl Ifd {
                 let mut field = [0u8; 8];
                 field[..value.len()].copy_from_slice(value);
                 IfdEntry {
-                    tag: u16::from_le_bytes([entry[0], entry[1]]),
-                    kind: u16::from_le_bytes([entry[2], entry[3]]),
-                    count: little_endian(count),
+                    tag: byte_order.unsigned(&entry[0..2]) as u16,
+                    kind: byte_order.unsigned(&entry[2..4]) as u16,
+                    count: byte_order.unsigned(count),
                     field,
                 }
             })
             .collect();
-        Ok((Ifd { entries, bigtiff }, next))
+        Ok((
+            Ifd {
+                entries,
+                bigtiff,
+                byte_order,
+            },
+            next,
+        ))
     }
 
     fn entry(&self, tag: u16) -> Option<&IfdEntry> {
@@ -285,7 +293,10 @@ impl Ifd {
         if length <= field_bytes {
             return Ok(entry.field[..length as usize].to_vec());
         }
-        source.read_range(u64::from_le_bytes(entry.field), length)
+        let offset = self
+            .byte_order
+            .unsigned(&entry.field[..field_bytes as usize]);
+        source.read_range(offset, length)
     }
 
     fn integers<R: RangeRead>(&self, source: &R, tag: u16) -> Result<Vec<u64>, Error> {
@@ -296,7 +307,7 @@ impl Ifd {
         Ok(self
             .bytes(source, entry)?
             .chunks_exact(width)
-            .map(little_endian)
+            .map(|value| self.byte_order.unsigned(value))
             .collect())
     }
 
@@ -310,7 +321,9 @@ impl Ifd {
                 entry.count
             )));
         }
-        Ok(little_endian(&entry.field[..entry.integer_width()?]))
+        Ok(self
+            .byte_order
+            .unsigned(&entry.field[..entry.integer_width()?]))
     }
 }
 
@@ -580,6 +593,7 @@ const MAX_IFDS: usize = 1_048_576;
 struct IfdChain<'a, R: RangeRead> {
     source: &'a R,
     bigtiff: bool,
+    byte_order: ByteOrder,
     next_ifd_offset: u64,
     visited: std::collections::HashSet<u64>,
 }
@@ -587,24 +601,25 @@ struct IfdChain<'a, R: RangeRead> {
 impl<'a, R: RangeRead> IfdChain<'a, R> {
     fn open(source: &'a R) -> Result<Self, Error> {
         let header = source.read_range(0, 8)?;
-        if &header[0..2] != b"II" {
-            return Err(Error::Format("not a little-endian tiff".into()));
-        }
-        let (bigtiff, next_ifd_offset) = match u16::from_le_bytes([header[2], header[3]]) {
-            42 => (false, little_endian(&header[4..8])),
+        let byte_order = ByteOrder::of_tiff(&header)?;
+        let version = byte_order.unsigned(&header[2..4]);
+        let offset_size = byte_order.unsigned(&header[4..6]);
+        let pad = byte_order.unsigned(&header[6..8]);
+        let (bigtiff, next_ifd_offset) = match (version, offset_size, pad) {
+            (42, _, _) => (false, byte_order.unsigned(&header[4..8])),
             // bigtiff follows version 43 with offset size 8, a zero pad and an 8 byte first ifd offset
-            43 if header[4..8] == [8, 0, 0, 0] => (true, little_endian(&source.read_range(8, 8)?)),
-            version => {
+            (43, 8, 0) => (true, byte_order.unsigned(&source.read_range(8, 8)?)),
+            _ => {
                 return Err(Error::Format(format!(
-                    "tiff version {version} with offset size {}, and geotiff-reader reads classic \
-                     tiff (42) and BigTIFF (43) with 8 byte offsets",
-                    u16::from_le_bytes([header[4], header[5]])
+                    "tiff version {version} with offset size {offset_size}, and geotiff-reader \
+                     reads classic tiff (42) and BigTIFF (43) with 8 byte offsets"
                 )));
             }
         };
         Ok(IfdChain {
             source,
             bigtiff,
+            byte_order,
             next_ifd_offset,
             visited: std::collections::HashSet::new(),
         })
@@ -629,7 +644,7 @@ impl<R: RangeRead> Iterator for IfdChain<'_, R> {
                 "tiff chains more than {MAX_IFDS} ifds, the most libtiff reads"
             ))));
         }
-        let (ifd, following) = match Ifd::read(self.source, at, self.bigtiff) {
+        let (ifd, following) = match Ifd::read(self.source, at, self.bigtiff, self.byte_order) {
             Ok(read) => read,
             Err(err) => return Some(Err(err)),
         };
@@ -957,6 +972,10 @@ fn unpacked_tile(l: &CogLevel, bytes: Vec<u8>, rows: usize) -> Result<Vec<u8>, E
         (None, 50001) => checked_length(webp_pixels(bytes, samples)?, expected)?,
         (None, compression) => decompressed_tile(compression, bytes, expected)?,
     };
+    // libtiff swaps samples before horizontal accumulation, and fpAcc byte planes run most significant first in either byte order
+    if l.predictor != 3 {
+        l.byte_order.swap_to_little_endian(&mut raw, sample);
+    }
     match l.predictor {
         1 => {}
         2 => undo_horizontal(&mut raw, l.tile_width * samples, samples, l.bits),
@@ -1178,7 +1197,12 @@ fn read_geo_keys<R: RangeRead>(source: &R, ifd: &Ifd) -> Result<GeoKeyDirectory,
         Some(entry) => ifd.bytes(source, entry),
         None => Ok(Vec::new()),
     };
-    GeoKeyDirectory::read(&tag_bytes(34735)?, &tag_bytes(34736)?, &tag_bytes(34737)?)
+    GeoKeyDirectory::read(
+        ifd.byte_order,
+        &tag_bytes(34735)?,
+        &tag_bytes(34736)?,
+        &tag_bytes(34737)?,
+    )
 }
 
 fn parse_ifd<R: RangeRead>(
@@ -1191,6 +1215,7 @@ fn parse_ifd<R: RangeRead>(
     let (pixel_size, meta) = match (full_resolution, scale, tiepoint) {
         (None, Some(scale), Some(tiepoint)) => {
             let meta = geo_metadata(
+                ifd.byte_order,
                 &ifd.bytes(source, scale)?,
                 &ifd.bytes(source, tiepoint)?,
                 read_geo_keys(source, ifd)?,
@@ -1204,8 +1229,7 @@ fn parse_ifd<R: RangeRead>(
         }
         (Some(_), Some(scale), _) => {
             let scale = ifd.bytes(source, scale)?;
-            let scale_along =
-                |off: usize| f64::from_le_bytes(scale[off..off + 8].try_into().unwrap());
+            let scale_along = |off: usize| ifd.byte_order.double(&scale[off..]);
             ((scale_along(0), scale_along(8)), None)
         }
         // gdal writes no ModelPixelScale on overview ifds
@@ -1442,6 +1466,7 @@ fn parse_layout<R: RangeRead>(
         striped,
         band_interleaved,
         jpeg,
+        byte_order: ifd.byte_order,
     })
 }
 
@@ -1629,7 +1654,7 @@ fn doubles_tag<R: RangeRead>(source: &R, ifd: &Ifd, tag: u16) -> Result<Option<V
     Ok(Some(
         ifd.bytes(source, entry)?
             .chunks_exact(8)
-            .map(|bytes| f64::from_le_bytes(bytes.try_into().expect("chunks of eight")))
+            .map(|bytes| ifd.byte_order.double(bytes))
             .collect(),
     ))
 }

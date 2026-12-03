@@ -7,7 +7,7 @@ TIFF, BigTIFF, GeoTIFF and Cloud Optimized GeoTIFF reader in pure Rust. It fetch
 
 ## What it reads
 
-- Classic TIFF and BigTIFF, little-endian
+- Classic TIFF and BigTIFF, little-endian and big-endian
 - Tiles or strips, pixel- or band-interleaved (PlanarConfiguration 1 or 2)
 - Uncompressed, LZW, deflate, ZSTD, JPEG and WebP blocks
 - Horizontal (2) predictor on samples of any format, as libtiff applies it, and floating-point (3) predictor
@@ -20,7 +20,7 @@ GDAL_NODATA on a float32 band is narrowed to float, as GDAL and PROJ read it. GD
 
 JPEG covers 8 bit greyscale, RGB and YCbCr, and YCbCr reads as RGB the way GDAL returns it. By default it decodes through the pure Rust zune-jpeg, whose YCbCr upsampling and colour conversion differ from GDAL's by a few levels. The `turbojpeg` feature decodes through libjpeg-turbo with fancy upsampling and the accurate integer DCT, as GDAL does. It builds libjpeg-turbo from source, so it needs cmake and a C compiler, plus nasm on x86_64. WebP covers lossy and lossless 3 or 4 band files.
 
-Big-endian TIFF and writing are not supported.
+Writing is not supported.
 
 ## API
 
@@ -28,7 +28,7 @@ Big-endian TIFF and writing are not supported.
 - `read_window(level, col0, row0, cols, rows)` returns one band as `Vec<f64>`, `read_window_bands` returns one `Vec<f64>` per band, and both give NaN for nodata, masked pixels and pixels outside the image. `read_window_typed` returns one `TypedSamples` per band in the file's sample type with every sample as stored, nodata included, and `TypedSamples::widened` widens them to `f64` unchanged. Tiles with no bytes read as nodata, or zero without one, as GDAL fills them. Masked pixels and pixels outside the image read as nodata, or without one as NaN for floats and zero for integers. A typed read of an integer level with a mask and no nodata is an error.
 - `GeoTiffDirectories::open(source)` reads every IFD as a `GeoTiffDirectory` with its own georeferencing, NewSubfileType and GDAL_METADATA items, for files such as PROJ's datum shift grids where later IFDs are subgrids. It fails on the first IFD it cannot read. `GeoTiffDirectories::open_before_refusal(source)` reads IFDs the way PROJ reads a grid file: when an IFD after the first fails with `Error::Format`, it returns the IFDs before it as `readable` and the error as `refusal`. `Error::Format` covers the IFDs PROJ also stops at: no georeferencing, an image size, sample layout, PlanarConfiguration, block size or GeoKeyDirectory header PROJ or libtiff refuses, a codec libtiff does not build, and a next IFD offset that loops or points past the end. `Error::Unsupported` is an IFD PROJ may read and geotiff-reader cannot, such as a PackBits block or GDAL_METADATA it cannot parse, and it raises at any IFD, as does `Error::Io` and any failure on IFD 0. An IFD whose next IFD offset is cut off by the end of the file is the last IFD, as in libtiff. `read_window_typed(ifd, ...)` reads any IFD.
 - `RangeRead` is the byte source. `std::fs::File` and `&[u8]` implement it, and both raise `Error::Format` on a range past the end before allocating it. Override `read_ranges` to fetch the tiles of one window concurrently.
-- `read_geotiff_bands(bytes)` reads an uncompressed, pixel-interleaved GeoTIFF held in memory.
+- `read_geotiff_bands(bytes)` reads an uncompressed, pixel-interleaved classic GeoTIFF held in memory, in either byte order.
 
 ```rust
 use geotiff_reader::CogReader;
@@ -44,4 +44,4 @@ println!("origin {} {}, epsg {:?}", meta.origin_x, meta.origin_y, meta.geo_keys.
 
 ## License
 
-MPL-2.0, see [LICENSE](LICENSE). The PROJ grid fixtures under `tests/fixtures/proj_grids` carry their own licences, listed in the README there.
+MPL-2.0, see [LICENSE](LICENSE). The PROJ grid and test fixtures under `tests/fixtures/proj_grids` carry their own licences, listed in the README there.

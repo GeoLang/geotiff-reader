@@ -1,6 +1,6 @@
 # PROJ grid fixtures
 
-The `.tif` files are copied unchanged from proj-data 9.8.1 (`/usr/share/proj`, Fedora `proj-data-*` packages). Their licences come from proj-data's `copyright_and_licenses.csv`:
+The `.tif` files in the table are copied unchanged from proj-data 9.8.1 (`/usr/share/proj`, Fedora `proj-data-*` packages). Their licences come from proj-data's `copyright_and_licenses.csv`:
 
 | file | copyright | licence |
 | --- | --- | --- |
@@ -9,6 +9,8 @@ The `.tif` files are copied unchanged from proj-data 9.8.1 (`/usr/share/proj`, F
 | `nz_linz_nzgd2000-ka20161114-grid07.tif` | Land Information New Zealand | CC-BY-4.0 |
 | `dk_sdfi_s45b_2022.tif` | Agency for Data Supply and Infrastructure (SDFI) | CC-BY-4.0 |
 | `fr_ign_ggker08v2.tif` | Institut Géographique National (IGN) France | Open License France |
+
+`test_vgrid_bigendian.tif`, `test_vgrid_bigendian_bigtiff.tif`, `test_vgrid_pixelispoint.tif` and `test_vgrid_bigtiff.tif` are copied unchanged from PROJ 9.9.0 `data/tests`, © the PROJ contributors, MIT, with PROJ's licence text in `PROJ_COPYING`. The two big-endian files hold the same tags and samples as their little-endian twins `test_vgrid_pixelispoint.tif` and `test_vgrid_bigtiff.tif`.
 
 `ca_nrc_HT2_1997_CGG2013a.gdal_metadata.xml` is the GDAL_METADATA text of proj-data's `ca_nrc_HT2_1997_CGG2013a.tif`, © Natural Resources Canada, OGL-Canada-2.0. The 2 MB grid itself is not copied.
 

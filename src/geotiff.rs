@@ -22,6 +22,45 @@ pub const KEY_VALUE_USER_DEFINED: u16 = 32767;
 pub const GEO_DOUBLE_PARAMS_TAG: u16 = 34736;
 pub const GEO_ASCII_PARAMS_TAG: u16 = 34737;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ByteOrder {
+    Little,
+    Big,
+}
+
+impl ByteOrder {
+    pub(crate) fn of_tiff(header: &[u8]) -> Result<Self, Error> {
+        match &header[..2] {
+            b"II" => Ok(ByteOrder::Little),
+            b"MM" => Ok(ByteOrder::Big),
+            _ => Err(Error::Format(
+                "not a tiff, the header starts with neither II nor MM".into(),
+            )),
+        }
+    }
+
+    pub(crate) fn unsigned(self, bytes: &[u8]) -> u64 {
+        let append = |value: u64, byte: &u8| (value << 8) | u64::from(*byte);
+        match self {
+            ByteOrder::Little => bytes.iter().rev().fold(0, append),
+            ByteOrder::Big => bytes.iter().fold(0, append),
+        }
+    }
+
+    pub(crate) fn double(self, bytes: &[u8]) -> f64 {
+        f64::from_bits(self.unsigned(&bytes[..8]))
+    }
+
+    pub(crate) fn swap_to_little_endian(self, raw: &mut [u8], sample_bytes: usize) {
+        if self == ByteOrder::Little {
+            return;
+        }
+        for sample in raw.chunks_exact_mut(sample_bytes) {
+            sample.reverse();
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum GeoKeyValue {
     Short(u16),
@@ -82,13 +121,18 @@ impl GeoKeyDirectory {
             })
     }
 
-    pub(crate) fn read(directory: &[u8], doubles: &[u8], ascii: &[u8]) -> Result<Self, Error> {
+    pub(crate) fn read(
+        byte_order: ByteOrder,
+        directory: &[u8],
+        doubles: &[u8],
+        ascii: &[u8],
+    ) -> Result<Self, Error> {
         if directory.is_empty() {
             return Ok(Self::default());
         }
         let shorts: Vec<u16> = directory
             .chunks_exact(2)
-            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .map(|pair| byte_order.unsigned(pair) as u16)
             .collect();
         let key_count = *shorts.get(3).ok_or_else(|| {
             Error::Format("GeoKeyDirectory is shorter than its four-short header".into())
@@ -116,10 +160,7 @@ impl GeoKeyDirectory {
                             .get(start..start + usize::from(count) * 8)
                             .ok_or_else(|| outside("GeoDoubleParams"))?;
                         GeoKeyValue::Doubles(
-                            bytes
-                                .chunks_exact(8)
-                                .map(|b| f64::from_le_bytes(b.try_into().unwrap()))
-                                .collect(),
+                            bytes.chunks_exact(8).map(|b| byte_order.double(b)).collect(),
                         )
                     }
                     GEO_ASCII_PARAMS_TAG => {
@@ -343,8 +384,8 @@ pub struct GeoTiffBands {
 }
 
 pub fn read_geotiff_bands(data: &[u8]) -> Result<GeoTiffBands, Error> {
-    let ifd_offset = first_ifd_offset(data)?;
-    let num_entries = read_u16_at(data, ifd_offset) as usize;
+    let (byte_order, ifd_offset) = first_ifd(data)?;
+    let num_entries = read_u16_at(byte_order, data, ifd_offset) as usize;
     if ifd_offset + 2 + num_entries * 12 > data.len() {
         return Err(Error::Format("truncated IFD".into()));
     }
@@ -369,20 +410,26 @@ pub fn read_geotiff_bands(data: &[u8]) -> Result<GeoTiffBands, Error> {
 
     for i in 0..num_entries {
         let entry_off = ifd_offset + 2 + i * 12;
-        let tag = read_u16_at(data, entry_off);
-        let count = read_u32_at(data, entry_off + 4);
-        let value = read_u32_at(data, entry_off + 8);
+        let tag = read_u16_at(byte_order, data, entry_off);
+        let kind = read_u16_at(byte_order, data, entry_off + 2);
+        let count = read_u32_at(byte_order, data, entry_off + 4);
+        // tiff left-justifies a single SHORT in the 4 byte value field
+        let value = if kind == 3 && count == 1 {
+            u32::from(read_u16_at(byte_order, data, entry_off + 8))
+        } else {
+            read_u32_at(byte_order, data, entry_off + 8)
+        };
 
         match tag {
             256 => width = value,
             257 => height = value,
-            258 => bits_per_sample = read_shorts(data, entry_off)?,
+            258 => bits_per_sample = read_shorts(byte_order, data, entry_off)?,
             259 => compression = (value & 0xffff) as u16,
-            273 => strip_offsets = read_offset_array(data, entry_off)?,
+            273 => strip_offsets = read_offset_array(byte_order, data, entry_off)?,
             277 => samples = value,
             278 => rows_per_strip = value,
             284 => planar = value as u16,
-            339 => sample_formats = read_shorts(data, entry_off)?,
+            339 => sample_formats = read_shorts(byte_order, data, entry_off)?,
             33550 => pixel_scale_offset = value,
             33922 => tiepoint_offset = value,
             34735 => {
@@ -469,11 +516,13 @@ pub fn read_geotiff_bands(data: &[u8]) -> Result<GeoTiffBands, Error> {
         if base + strip_bytes > data.len() {
             return Err(Error::Format("truncated strip data".into()));
         }
+        let mut strip = data[base..base + strip_bytes].to_vec();
+        byte_order.swap_to_little_endian(&mut strip, sample_bytes);
         for pixel in 0..strip_pixels {
             let dest = row0 * width as usize + pixel;
             for (band, values) in band_values.iter_mut().enumerate() {
-                let off = base + (pixel * samples as usize + band) * sample_bytes;
-                values[dest] = format.decode(&data[off..]);
+                let off = (pixel * samples as usize + band) * sample_bytes;
+                values[dest] = format.decode(&strip[off..]);
             }
         }
     }
@@ -483,11 +532,13 @@ pub fn read_geotiff_bands(data: &[u8]) -> Result<GeoTiffBands, Error> {
             .ok_or_else(|| Error::Format("georeferencing tag outside file".into()))
     };
     let geo_keys = GeoKeyDirectory::read(
+        byte_order,
         tag_bytes(geo_keys_offset, geo_keys_count as usize * 2)?,
         tag_bytes(geo_doubles_offset, geo_doubles_count as usize * 8)?,
         tag_bytes(geo_ascii_offset, geo_ascii_count as usize)?,
     )?;
     let meta = geo_metadata(
+        byte_order,
         tag_bytes(pixel_scale_offset, 24)?,
         tag_bytes(tiepoint_offset, 48)?,
         geo_keys,
@@ -501,42 +552,37 @@ pub fn read_geotiff_bands(data: &[u8]) -> Result<GeoTiffBands, Error> {
     })
 }
 
-fn first_ifd_offset(data: &[u8]) -> Result<usize, Error> {
+fn first_ifd(data: &[u8]) -> Result<(ByteOrder, usize), Error> {
     if data.len() < 8 {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "file too small").into());
     }
 
-    let le = data[0] == b'I' && data[1] == b'I';
-    if !le {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "only little-endian TIFF supported",
-        )
-        .into());
-    }
+    let byte_order = ByteOrder::of_tiff(data)?;
 
-    let magic = read_u16_at(data, 2);
+    let magic = read_u16_at(byte_order, data, 2);
     if magic != 42 {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "not a TIFF file").into());
     }
 
-    let ifd_offset = read_u32_at(data, 4) as usize;
+    let ifd_offset = read_u32_at(byte_order, data, 4) as usize;
     if ifd_offset + 2 > data.len() {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid IFD offset").into());
     }
-    Ok(ifd_offset)
+    Ok((byte_order, ifd_offset))
 }
 
 pub(crate) fn geo_metadata(
+    byte_order: ByteOrder,
     pixel_scale: &[u8],
     tiepoint: &[u8],
     mut geo_keys: GeoKeyDirectory,
 ) -> GeoTiffMetadata {
-    let pixel_width = read_f64_at(pixel_scale, 0);
-    let pixel_height = read_f64_at(pixel_scale, 8);
+    let double_at = |values: &[u8], offset: usize| byte_order.double(&values[offset..]);
+    let pixel_width = double_at(pixel_scale, 0);
+    let pixel_height = double_at(pixel_scale, 8);
     // geotiff ModelTiepoint is raster I, J, K followed by model X, Y, Z
-    let mut origin_x = read_f64_at(tiepoint, 24) - read_f64_at(tiepoint, 0) * pixel_width;
-    let mut origin_y = read_f64_at(tiepoint, 32) + read_f64_at(tiepoint, 8) * pixel_height;
+    let mut origin_x = double_at(tiepoint, 24) - double_at(tiepoint, 0) * pixel_width;
+    let mut origin_y = double_at(tiepoint, 32) + double_at(tiepoint, 8) * pixel_height;
 
     if geo_keys.short(GT_RASTER_TYPE_KEY) == Some(RASTER_PIXEL_IS_POINT) {
         // geotiff RasterPixelIsPoint puts the tiepoint on the center of its pixel
@@ -559,24 +605,28 @@ pub(crate) fn geo_metadata(
     }
 }
 
-fn read_shorts(data: &[u8], entry_off: usize) -> Result<Vec<u16>, Error> {
-    let count = read_u32_at(data, entry_off + 4) as usize;
-    let value = read_u32_at(data, entry_off + 8);
-    if count <= 2 {
-        return Ok((0..count).map(|i| (value >> (16 * i)) as u16).collect());
-    }
-    let offset = value as usize;
+fn read_shorts(byte_order: ByteOrder, data: &[u8], entry_off: usize) -> Result<Vec<u16>, Error> {
+    let count = read_u32_at(byte_order, data, entry_off + 4) as usize;
+    let offset = if count <= 2 {
+        entry_off + 8
+    } else {
+        read_u32_at(byte_order, data, entry_off + 8) as usize
+    };
     if offset + count * 2 > data.len() {
         return Err(Error::Format("SHORT array outside file".into()));
     }
     Ok((0..count)
-        .map(|i| read_u16_at(data, offset + i * 2))
+        .map(|i| read_u16_at(byte_order, data, offset + i * 2))
         .collect())
 }
 
-fn read_offset_array(data: &[u8], entry_off: usize) -> Result<Vec<u32>, Error> {
-    let typ = read_u16_at(data, entry_off + 2);
-    let count = read_u32_at(data, entry_off + 4) as usize;
+fn read_offset_array(
+    byte_order: ByteOrder,
+    data: &[u8],
+    entry_off: usize,
+) -> Result<Vec<u32>, Error> {
+    let typ = read_u16_at(byte_order, data, entry_off + 2);
+    let count = read_u32_at(byte_order, data, entry_off + 4) as usize;
     if count == 0 {
         return Ok(Vec::new());
     }
@@ -590,52 +640,28 @@ fn read_offset_array(data: &[u8], entry_off: usize) -> Result<Vec<u32>, Error> {
         }
     };
     let inline_n = 4 / elem_size;
-    if count <= inline_n {
-        let mut out = Vec::with_capacity(count);
-        for i in 0..count {
-            let at = entry_off + 8 + i * elem_size;
-            let v = if elem_size == 2 {
-                u32::from(read_u16_at(data, at))
-            } else {
-                read_u32_at(data, at)
-            };
-            out.push(v);
-        }
-        return Ok(out);
-    }
-    let offset = read_u32_at(data, entry_off + 8) as usize;
+    let offset = if count <= inline_n {
+        entry_off + 8
+    } else {
+        read_u32_at(byte_order, data, entry_off + 8) as usize
+    };
     if offset + count * elem_size > data.len() {
         return Err(Error::Format("offset array outside file".into()));
     }
-    let mut out = Vec::with_capacity(count);
-    for i in 0..count {
-        let at = offset + i * elem_size;
-        let v = if elem_size == 2 {
-            u32::from(read_u16_at(data, at))
-        } else {
-            read_u32_at(data, at)
-        };
-        out.push(v);
-    }
-    Ok(out)
+    Ok((0..count)
+        .map(|i| {
+            let at = offset + i * elem_size;
+            byte_order.unsigned(&data[at..at + elem_size]) as u32
+        })
+        .collect())
 }
 
-fn read_u16_at(data: &[u8], offset: usize) -> u16 {
-    u16::from_le_bytes([data[offset], data[offset + 1]])
+fn read_u16_at(byte_order: ByteOrder, data: &[u8], offset: usize) -> u16 {
+    byte_order.unsigned(&data[offset..offset + 2]) as u16
 }
 
-fn read_u32_at(data: &[u8], offset: usize) -> u32 {
-    u32::from_le_bytes([
-        data[offset],
-        data[offset + 1],
-        data[offset + 2],
-        data[offset + 3],
-    ])
-}
-
-fn read_f64_at(data: &[u8], offset: usize) -> f64 {
-    let bytes: [u8; 8] = data[offset..offset + 8].try_into().unwrap();
-    f64::from_le_bytes(bytes)
+fn read_u32_at(byte_order: ByteOrder, data: &[u8], offset: usize) -> u32 {
+    byte_order.unsigned(&data[offset..offset + 4]) as u32
 }
 
 #[cfg(test)]

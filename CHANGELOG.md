@@ -9,6 +9,7 @@ All notable changes to this project will be documented in this file.
 - 2026-11-28: TIFF and GeoTIFF reading moved here from terrano-core: `CogReader`, `GeoTiffDirectories`, `RangeRead`, `read_geotiff_bands` and the GeoKey and sample format types, returning plain `Vec` samples and `TypedSamples`.
 - 2026-11-28: `GeoTiffDirectories::open_before_refusal` returns the IFDs read before the first IFD PROJ also stops at, with that `Error::Format` as the refusal, and raises on IFD 0, `Error::Unsupported` and `Error::Io`, as PROJ opens GeoTIFF grids.
 - 2026-11-28: `Error::Unsupported` for IFDs PROJ may read and geotiff-reader cannot, such as codecs outside its list and GDAL_METADATA it cannot parse.
+- 2026-12-03: big-endian (`MM`) classic TIFF and BigTIFF read through `CogReader`, `GeoTiffDirectories` and `read_geotiff_bands`, with samples swapped before horizontal predictor accumulation as libtiff does. A header that starts with neither `II` nor `MM` now fails with "not a tiff, the header starts with neither II nor MM".
 
 ### Changed
 
