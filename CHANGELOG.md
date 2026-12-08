@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-08
+
+### Changed
+
+- 2026-12-08: the package is published as `geolang-geotiff-reader` and its library is still `geotiff_reader`.
+
 ### Added
 
 - 2026-11-28: TIFF and GeoTIFF reading moved here from terrano-core: `CogReader`, `GeoTiffDirectories`, `RangeRead`, `read_geotiff_bands` and the GeoKey and sample format types, returning plain `Vec` samples and `TypedSamples`.

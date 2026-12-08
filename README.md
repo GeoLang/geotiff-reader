@@ -5,6 +5,10 @@
 
 TIFF, BigTIFF, GeoTIFF and Cloud Optimized GeoTIFF reader in pure Rust. It fetches only the byte ranges a read needs, so a source backed by HTTP `Range` requests reads a remote file without downloading it. It builds for `wasm32-unknown-unknown` with default features.
 
+```toml
+geotiff-reader = { package = "geolang-geotiff-reader", version = "0.1" }
+```
+
 ## What it reads
 
 - Classic TIFF and BigTIFF, little-endian and big-endian

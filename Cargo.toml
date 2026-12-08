@@ -1,5 +1,5 @@
 [package]
-name = "geotiff-reader"
+name = "geolang-geotiff-reader"
 description = "TIFF, BigTIFF, GeoTIFF and Cloud Optimized GeoTIFF reader with windowed reads over byte ranges"
 version = "0.1.0"
 edition = "2024"
@@ -7,6 +7,10 @@ license = "MPL-2.0"
 repository = "https://github.com/GeoLang/geotiff-reader"
 authors = ["GeoLang <tiletopia@proton.me>"]
 rust-version = "1.87"
+
+[lib]
+# the geotiff-reader name on crates.io belongs to another project
+name = "geotiff_reader"
 
 [dependencies]
 thiserror = "2"
