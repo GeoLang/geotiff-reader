@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Changed
+
+- 2026-12-09: the package is licensed under AGPL-3.0-or-later, was MPL-2.0.
+
 ## [0.1.0] - 2026-12-08
 
 ### Changed

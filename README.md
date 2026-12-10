@@ -1,7 +1,7 @@
 # geotiff-reader
 
 [![CI](https://github.com/GeoLang/geotiff-reader/actions/workflows/ci.yml/badge.svg)](https://github.com/GeoLang/geotiff-reader/actions)
-[![License: MPL-2.0](https://img.shields.io/badge/License-MPL--2.0-brightgreen.svg)](LICENSE)
+[![License: AGPL-3.0-or-later](https://img.shields.io/badge/License-AGPL--3.0--or--later-brightgreen.svg)](LICENSE)
 
 TIFF, BigTIFF, GeoTIFF and Cloud Optimized GeoTIFF reader in pure Rust. It fetches only the byte ranges a read needs, so a source backed by HTTP `Range` requests reads a remote file without downloading it. It builds for `wasm32-unknown-unknown` with default features.
 
@@ -48,4 +48,4 @@ println!("origin {} {}, epsg {:?}", meta.origin_x, meta.origin_y, meta.geo_keys.
 
 ## License
 
-MPL-2.0, see [LICENSE](LICENSE). The PROJ grid and test fixtures under `tests/fixtures/proj_grids` carry their own licences, listed in the README there.
+AGPL-3.0-or-later, see [LICENSE](LICENSE). The PROJ grid and test fixtures under `tests/fixtures/proj_grids` carry their own licences, listed in the README there.
