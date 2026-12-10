@@ -4,9 +4,15 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-10
+
 ### Changed
 
 - 2026-12-09: the package is licensed under AGPL-3.0-or-later, was MPL-2.0.
+
+### Fixed
+
+- 2026-12-10: an IFD without SampleFormat reads as unsigned integer and one without BitsPerSample as 1 bit, the TIFF defaults, so GeoJP2 boxes with 8 bit samples and no SampleFormat open. They were read as 64 bit float.
 
 ## [0.1.0] - 2026-12-08
 

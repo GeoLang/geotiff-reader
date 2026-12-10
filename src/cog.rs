@@ -1280,8 +1280,9 @@ fn parse_layout<R: RangeRead>(
 
     let bits_list = ifd.integers(source, 258)?;
     let format_list = ifd.integers(source, 339)?;
-    let mut bits = 64u32;
-    let mut format = 3u32;
+    // tiff BitsPerSample defaults to 1 and SampleFormat to 1, unsigned integer
+    let mut bits = 1u32;
+    let mut format = 1u32;
     if let Some(&first) = bits_list.first() {
         if bits_list.iter().any(|&b| b != first) {
             return Err(Error::Format(
@@ -4412,6 +4413,28 @@ mod tests {
             assert_samples_match_libtiff(&grids, 0, &decoded[0]),
             2 * 6 * 157 * 2
         );
+    }
+
+    #[test]
+    fn missing_sample_format_and_bits_take_the_tiff_defaults() {
+        let mut entries = byte_image_entries((2, 2), 16, 1, 1, 1);
+        entries.retain(|entry| entry.0 != 339);
+        let tiff = assemble_tiff(&[TestIfd {
+            entries: entries.clone(),
+            blocks: vec![vec![0; 256]],
+            striped: false,
+        }]);
+        let reader = CogReader::open(tiff.as_slice()).unwrap();
+        assert_eq!(reader.levels()[0].sample_format(), SampleFormat::U8);
+
+        entries.retain(|entry| entry.0 != 258);
+        let tiff = assemble_tiff(&[TestIfd {
+            entries,
+            blocks: vec![vec![0; 256]],
+            striped: false,
+        }]);
+        let err = open_err(&tiff);
+        assert!(err.contains("1 bits format 1"), "{err}");
     }
 
     #[test]
