@@ -19,7 +19,10 @@ struct GdalLevel<'a> {
 }
 
 fn assert_reads_as_gdal_does(cog: &[u8], levels: &[GdalLevel<'_>]) {
-    let reader = CogReader::open(cog).unwrap();
+    assert_reader_reads_as_gdal_does(&CogReader::open(cog).unwrap(), levels);
+}
+
+fn assert_reader_reads_as_gdal_does(reader: &CogReader<&[u8]>, levels: &[GdalLevel<'_>]) {
     assert_eq!(reader.levels().len(), levels.len());
     for (index, want) in levels.iter().enumerate() {
         let level = &reader.levels()[index];
@@ -313,6 +316,16 @@ const GDAL_LERC_LOSSY: &[u8] = include_bytes!("fixtures/copdem_float32_lerc_loss
 const GDAL_LERC_NAN: &[u8] = include_bytes!("fixtures/copdem_float32_lerc_nan.tif");
 const GDAL_LERC_DEFLATE_BYTE: &[u8] = include_bytes!("fixtures/worldcover_lerc_deflate.tif");
 const GDAL_LERC_ZSTD_INT16: &[u8] = include_bytes!("fixtures/copdem_int16_lerc_zstd.tif");
+
+// gdal 3.13 wrote these from the crops above: the masked byte one with `-co BLOCKYSIZE=7` and
+// `--config GDAL_TIFF_INTERNAL_MASK NO`, and the float32 one with `gdaladdo -ro -r average
+// --config COMPRESS_OVERVIEW DEFLATE` at 2 and 4
+const GDAL_EXTERNAL_MASK_TIFF: &[u8] = include_bytes!("fixtures/worldcover_external_msk.tif");
+const GDAL_EXTERNAL_MASK: &[u8] = include_bytes!("fixtures/worldcover_external_msk.tif.msk");
+const GDAL_EXTERNAL_OVERVIEWS_TIFF: &[u8] =
+    include_bytes!("fixtures/copdem_float32_external_ovr.tif");
+const GDAL_EXTERNAL_OVERVIEWS: &[u8] =
+    include_bytes!("fixtures/copdem_float32_external_ovr.tif.ovr");
 
 fn assert_base_level_reads_as_gdal_does(tiff: &[u8], format: SampleFormat, want: GdalLevel<'_>) {
     assert_eq!(
@@ -658,4 +671,90 @@ fn test_cog_reader_reads_gdal_lerc_bare_and_wrapped() {
             ..copdem
         },
     );
+}
+
+#[test]
+fn test_cog_reader_reads_a_gdal_msk_beside_the_tiff() {
+    let reader = CogReader::open(GDAL_EXTERNAL_MASK_TIFF)
+        .unwrap()
+        .with_mask_file(GDAL_EXTERNAL_MASK)
+        .unwrap();
+    assert!(reader.levels()[0].masked());
+    assert_reader_reads_as_gdal_does(
+        &reader,
+        &[GdalLevel {
+            width: 48,
+            height: 40,
+            masked: 210,
+            sum: 94590.0,
+            pixels: &[
+                (0, 0, f64::NAN),
+                (17, 5, 60.0),
+                (30, 35, 30.0),
+                (47, 39, 30.0),
+            ],
+        }],
+    );
+    let internal = CogReader::open(GDAL_LZW_BYTE_MASKED).unwrap();
+    let err = internal
+        .with_mask_file(GDAL_EXTERNAL_MASK)
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(err.contains("internal mask"), "{err}");
+}
+
+#[test]
+fn test_cog_reader_reads_a_gdal_ovr_beside_the_tiff() {
+    let reader = CogReader::open(GDAL_EXTERNAL_OVERVIEWS_TIFF)
+        .unwrap()
+        .with_overview_file(GDAL_EXTERNAL_OVERVIEWS)
+        .unwrap();
+    let base = GdalLevel {
+        width: 48,
+        height: 40,
+        masked: 0,
+        sum: 3116586.0842285156,
+        pixels: &[(0, 0, 1451.9425048828125), (47, 39, 2027.1412353515625)],
+    };
+    assert_reader_reads_as_gdal_does(
+        &reader,
+        &[
+            base,
+            GdalLevel {
+                width: 24,
+                height: 20,
+                sum: 779146.5189208984,
+                pixels: &[
+                    (0, 0, 1446.71630859375),
+                    (8, 5, 1498.4525146484375),
+                    (23, 19, 2028.770263671875),
+                ],
+                ..base
+            },
+            GdalLevel {
+                width: 12,
+                height: 10,
+                sum: 194786.63024902344,
+                pixels: &[
+                    (0, 0, 1440.1563720703125),
+                    (4, 2, 1486.872802734375),
+                    (11, 9, 2002.9041748046875),
+                ],
+                ..base
+            },
+        ],
+    );
+    let widths: Vec<f64> = reader
+        .levels()
+        .iter()
+        .map(|level| level.pixel_width)
+        .collect();
+    assert_eq!(widths[1], widths[0] * 2.0);
+    let err = reader
+        .with_overview_file(GDAL_EXTERNAL_OVERVIEWS)
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(err.contains("internal overviews"), "{err}");
 }

@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.2.3] - 2026-12-11
+
+### Added
+
+- 2026-12-11: `CogReader::with_overview_file` reads the overviews of a GDAL `.ovr` as levels after the tiff's, and `CogReader::with_mask_file` masks each level with the matching ifd of a GDAL `.msk`, where a 0 sample masks the pixel. Both refuse a tiff with internal overviews or an internal mask, which GDAL reads in their place.
+
 ## [0.2.2] - 2026-12-11
 
 ### Added

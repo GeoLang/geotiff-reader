@@ -84,7 +84,8 @@ pub struct CogLevel {
     format: u32,
     nodata: Option<f64>,
     palette: Option<Vec<[u16; 3]>>,
-    mask: Option<TransparencyMask>,
+    mask: Option<LevelMask>,
+    file: usize,
     striped: bool,
     band_interleaved: bool,
     south_up: bool,
@@ -208,6 +209,12 @@ fn unread_layout(bits: u32, format: u32) -> String {
 }
 
 #[derive(Debug, Clone)]
+enum LevelMask {
+    Internal(TransparencyMask),
+    External(Box<CogLevel>),
+}
+
+#[derive(Debug, Clone)]
 struct TransparencyMask {
     width: usize,
     height: usize,
@@ -220,7 +227,7 @@ struct TransparencyMask {
 }
 
 pub struct CogReader<R: RangeRead> {
-    source: R,
+    files: Vec<R>,
     levels: Vec<CogLevel>,
     georeferencing: Georeferencing,
     geo_keys: GeoKeyDirectory,
@@ -456,7 +463,7 @@ fn attach_masks(levels: &mut [CogLevel], masks: Vec<TransparencyMask>) -> Result
                 mask.width, mask.height
             )));
         }
-        level.mask = Some(mask);
+        level.mask = Some(LevelMask::Internal(mask));
     }
     Ok(())
 }
@@ -976,7 +983,7 @@ impl<R: RangeRead> CogReader<R> {
         };
         attach_masks(&mut levels, masks)?;
         Ok(CogReader {
-            source,
+            files: vec![source],
             levels,
             georeferencing: full.georeferencing,
             geo_keys: full.geo_keys,
@@ -1025,6 +1032,79 @@ impl<R: RangeRead> CogReader<R> {
         }
         self.georeferencing = georeferencing;
         self
+    }
+
+    pub fn with_overview_file(mut self, overviews: R) -> Result<Self, Error> {
+        // gdal reads an .ovr only for a tiff without internal overviews
+        if self.levels.len() > 1 {
+            return Err(Error::InvalidInput(format!(
+                "the tiff has {} internal overviews, and gdal reads an .ovr only without them",
+                self.levels.len() - 1
+            )));
+        }
+        let file = self.files.len();
+        let mut levels = Vec::new();
+        let mut masks = Vec::new();
+        for ifd in IfdChain::open(&overviews)? {
+            let ifd = ifd?;
+            // tiff NewSubfileType bit 2 marks transparency masks
+            if ifd.integer(254, 0)? & 4 != 0 {
+                masks.push(parse_mask_ifd(&overviews, &ifd)?);
+                continue;
+            }
+            let mut level = parse_overview_ifd(&overviews, &ifd, &self.levels[0])?;
+            level.file = file;
+            levels.push(level);
+        }
+        attach_masks(&mut levels, masks)?;
+        self.levels.extend(levels);
+        self.files.push(overviews);
+        Ok(self)
+    }
+
+    pub fn with_mask_file(mut self, masks: R) -> Result<Self, Error> {
+        // gdal reads a .msk only for a tiff without an internal mask
+        if self.levels.iter().any(|level| level.mask.is_some()) {
+            return Err(Error::InvalidInput(
+                "the tiff has an internal mask, and gdal reads a .msk only without one".into(),
+            ));
+        }
+        let file = self.files.len();
+        let mut mask_levels = Vec::new();
+        for ifd in IfdChain::open(&masks)? {
+            let mut mask = parse_layout(&masks, &ifd?, (1.0, 1.0))?;
+            mask.file = file;
+            mask_levels.push(mask);
+        }
+        if mask_levels.len() != self.levels.len() {
+            return Err(Error::Format(format!(
+                "the .msk has {} ifds for {} levels, and CogReader applies masks only when \
+                 every level has one",
+                mask_levels.len(),
+                self.levels.len()
+            )));
+        }
+        for (level, mut mask) in self.levels.iter_mut().zip(mask_levels) {
+            // gdal CreateMaskBand writes a .msk of one byte or bit sample per pixel
+            let one_mask_sample = mask.samples == 1 && mask.sample_format() == SampleFormat::U8;
+            if !one_mask_sample || (mask.width, mask.height) != (level.width, level.height) {
+                return Err(Error::Format(format!(
+                    "the .msk ifd of {}x{} pixels with {} {} samples does not mask the {}x{} \
+                     level, and CogReader reads one u8 sample per pixel",
+                    mask.width,
+                    mask.height,
+                    mask.samples,
+                    mask.sample_format().name(),
+                    level.width,
+                    level.height
+                )));
+            }
+            // gdal reads .msk rows in the order of the tiff's rows
+            mask.south_up = level.south_up;
+            level.mask = Some(LevelMask::External(Box::new(mask)));
+        }
+        self.files.push(masks);
+        Ok(self)
     }
 
     pub fn georeferencing(&self) -> &Georeferencing {
@@ -1079,7 +1159,7 @@ impl<R: RangeRead> CogReader<R> {
             cols,
             rows,
         };
-        read_bands(&self.source, self.level_at(level)?, window)
+        read_bands(&self.files, self.level_at(level)?, window)
     }
 
     pub fn read_window_typed(
@@ -1096,7 +1176,7 @@ impl<R: RangeRead> CogReader<R> {
             cols,
             rows,
         };
-        read_typed(&self.source, self.level_at(level)?, window)
+        read_typed(&self.files, self.level_at(level)?, window)
     }
 
     pub fn read_window_masked(
@@ -1113,7 +1193,7 @@ impl<R: RangeRead> CogReader<R> {
             cols,
             rows,
         };
-        read_masked(&self.source, self.level_at(level)?, window)
+        read_masked(&self.files, self.level_at(level)?, window)
     }
 
     fn level_at(&self, level: usize) -> Result<&CogLevel, Error> {
@@ -1173,7 +1253,7 @@ impl TypedSamples {
 }
 
 fn read_bands<R: RangeRead>(
-    source: &R,
+    files: &[R],
     l: &CogLevel,
     window: PixelWindow,
 ) -> Result<Vec<Vec<f64>>, Error> {
@@ -1182,40 +1262,40 @@ fn read_bands<R: RangeRead>(
         // gdal NullBlock fills image tiles with no bytes with nodata, or zero without one
         empty_tile: if l.nodata.is_some() { f64::NAN } else { 0.0 },
     };
-    read_planes(source, l, window, fill, |bytes, rows| {
+    read_planes(files, l, window, fill, |bytes, rows| {
         decode_tile(l, bytes, rows)
     })
 }
 
 fn read_typed<R: RangeRead>(
-    source: &R,
+    files: &[R],
     l: &CogLevel,
     window: PixelWindow,
 ) -> Result<Vec<TypedSamples>, Error> {
     match l.sample_format() {
-        SampleFormat::U8 => read_stored_bands(source, l, window, |values, nodata| {
+        SampleFormat::U8 => read_stored_bands(files, l, window, |values, nodata| {
             TypedSamples::U8 { values, nodata }
         }),
-        SampleFormat::I8 => read_stored_bands(source, l, window, |values, nodata| {
+        SampleFormat::I8 => read_stored_bands(files, l, window, |values, nodata| {
             TypedSamples::I8 { values, nodata }
         }),
-        SampleFormat::U16 => read_stored_bands(source, l, window, |values, nodata| {
+        SampleFormat::U16 => read_stored_bands(files, l, window, |values, nodata| {
             TypedSamples::U16 { values, nodata }
         }),
-        SampleFormat::I16 => read_stored_bands(source, l, window, |values, nodata| {
+        SampleFormat::I16 => read_stored_bands(files, l, window, |values, nodata| {
             TypedSamples::I16 { values, nodata }
         }),
-        SampleFormat::U32 => read_stored_bands(source, l, window, |values, nodata| {
+        SampleFormat::U32 => read_stored_bands(files, l, window, |values, nodata| {
             TypedSamples::U32 { values, nodata }
         }),
-        SampleFormat::I32 => read_stored_bands(source, l, window, |values, nodata| {
+        SampleFormat::I32 => read_stored_bands(files, l, window, |values, nodata| {
             TypedSamples::I32 { values, nodata }
         }),
         SampleFormat::F32 => {
-            read_stored_bands(source, l, window, |values, _| TypedSamples::F32(values))
+            read_stored_bands(files, l, window, |values, _| TypedSamples::F32(values))
         }
         SampleFormat::F64 => {
-            read_stored_bands(source, l, window, |values, _| TypedSamples::F64(values))
+            read_stored_bands(files, l, window, |values, _| TypedSamples::F64(values))
         }
     }
 }
@@ -1226,7 +1306,7 @@ pub struct MaskedSamples {
 }
 
 fn read_masked<R: RangeRead>(
-    source: &R,
+    files: &[R],
     l: &CogLevel,
     window: PixelWindow,
 ) -> Result<MaskedSamples, Error> {
@@ -1236,35 +1316,35 @@ fn read_masked<R: RangeRead>(
         ));
     }
     match l.sample_format() {
-        SampleFormat::U8 => read_stored_masked(source, l, window, |values, nodata| {
+        SampleFormat::U8 => read_stored_masked(files, l, window, |values, nodata| {
             TypedSamples::U8 { values, nodata }
         }),
-        SampleFormat::I8 => read_stored_masked(source, l, window, |values, nodata| {
+        SampleFormat::I8 => read_stored_masked(files, l, window, |values, nodata| {
             TypedSamples::I8 { values, nodata }
         }),
-        SampleFormat::U16 => read_stored_masked(source, l, window, |values, nodata| {
+        SampleFormat::U16 => read_stored_masked(files, l, window, |values, nodata| {
             TypedSamples::U16 { values, nodata }
         }),
-        SampleFormat::I16 => read_stored_masked(source, l, window, |values, nodata| {
+        SampleFormat::I16 => read_stored_masked(files, l, window, |values, nodata| {
             TypedSamples::I16 { values, nodata }
         }),
-        SampleFormat::U32 => read_stored_masked(source, l, window, |values, nodata| {
+        SampleFormat::U32 => read_stored_masked(files, l, window, |values, nodata| {
             TypedSamples::U32 { values, nodata }
         }),
-        SampleFormat::I32 => read_stored_masked(source, l, window, |values, nodata| {
+        SampleFormat::I32 => read_stored_masked(files, l, window, |values, nodata| {
             TypedSamples::I32 { values, nodata }
         }),
         SampleFormat::F32 => {
-            read_stored_masked(source, l, window, |values, _| TypedSamples::F32(values))
+            read_stored_masked(files, l, window, |values, _| TypedSamples::F32(values))
         }
         SampleFormat::F64 => {
-            read_stored_masked(source, l, window, |values, _| TypedSamples::F64(values))
+            read_stored_masked(files, l, window, |values, _| TypedSamples::F64(values))
         }
     }
 }
 
 fn read_stored_masked<R: RangeRead, T: Sample>(
-    source: &R,
+    files: &[R],
     l: &CogLevel,
     window: PixelWindow,
     band: impl Fn(Vec<T>, Option<T>) -> TypedSamples,
@@ -1276,7 +1356,7 @@ fn read_stored_masked<R: RangeRead, T: Sample>(
         // gdal NullBlock fills image tiles with no bytes with nodata, or zero without one
         empty_tile: Some(nodata.unwrap_or(T::from_f64(0.0))),
     };
-    let planes = read_planes(source, l, window, fill, |bytes, rows| {
+    let planes = read_planes(files, l, window, fill, |bytes, rows| {
         Ok(native_samples::<T>(&unpacked_tile(l, bytes, rows)?)
             .into_iter()
             .map(Some)
@@ -1296,7 +1376,7 @@ fn read_stored_masked<R: RangeRead, T: Sample>(
 }
 
 fn read_stored_bands<R: RangeRead, T: Sample>(
-    source: &R,
+    files: &[R],
     l: &CogLevel,
     window: PixelWindow,
     band: impl Fn(Vec<T>, Option<T>) -> TypedSamples,
@@ -1318,7 +1398,7 @@ fn read_stored_bands<R: RangeRead, T: Sample>(
         // gdal NullBlock fills tiles with no bytes with nodata, or zero without one
         empty_tile: nodata.unwrap_or(T::from_f64(0.0)),
     };
-    let planes = read_planes(source, l, window, fill, |bytes, rows| {
+    let planes = read_planes(files, l, window, fill, |bytes, rows| {
         Ok(native_samples::<T>(&unpacked_tile(l, bytes, rows)?))
     })?;
     Ok(planes
@@ -1328,14 +1408,46 @@ fn read_stored_bands<R: RangeRead, T: Sample>(
 }
 
 fn read_planes<R: RangeRead, T: Copy>(
-    source: &R,
+    files: &[R],
+    l: &CogLevel,
+    window: PixelWindow,
+    fill: PlaneFill<T>,
+    decode: impl Fn(Vec<u8>, usize) -> Result<Vec<T>, Error>,
+) -> Result<Vec<Vec<T>>, Error> {
+    let absent = fill.absent;
+    let mut planes = read_north_up_planes(files, l, window, fill, decode)?;
+    let Some(LevelMask::External(mask)) = &l.mask else {
+        return Ok(planes);
+    };
+    let opaque_fill = PlaneFill {
+        absent: 0u8,
+        // gdal reads mask blocks with no bytes as all zero
+        empty_tile: 0,
+    };
+    let opacity = read_north_up_planes(files, mask, window, opaque_fill, |bytes, rows| {
+        unpacked_tile(mask, bytes, rows)
+    })?;
+    for (pixel, _) in opacity[0]
+        .iter()
+        .enumerate()
+        .filter(|(_, opacity)| **opacity == 0)
+    {
+        for plane in &mut planes {
+            plane[pixel] = absent;
+        }
+    }
+    Ok(planes)
+}
+
+fn read_north_up_planes<R: RangeRead, T: Copy>(
+    files: &[R],
     l: &CogLevel,
     window: PixelWindow,
     fill: PlaneFill<T>,
     decode: impl Fn(Vec<u8>, usize) -> Result<Vec<T>, Error>,
 ) -> Result<Vec<Vec<T>>, Error> {
     if !l.south_up {
-        return read_stored_planes(source, l, window, fill, decode);
+        return read_stored_planes(files, l, window, fill, decode);
     }
     let PixelWindow {
         col0,
@@ -1356,7 +1468,7 @@ fn read_planes<R: RangeRead, T: Copy>(
         cols,
         rows: stored_end - stored_start,
     };
-    let stored = read_stored_planes(source, l, stored_window, fill, decode)?;
+    let stored = read_stored_planes(files, l, stored_window, fill, decode)?;
     for (plane, stored_plane) in out.iter_mut().zip(stored) {
         for (index, stored_row) in stored_plane.chunks_exact(cols).enumerate() {
             let row = l.height - 1 - row0 - (stored_start + index);
@@ -1367,7 +1479,7 @@ fn read_planes<R: RangeRead, T: Copy>(
 }
 
 fn read_stored_planes<R: RangeRead, T: Copy>(
-    source: &R,
+    files: &[R],
     l: &CogLevel,
     window: PixelWindow,
     fill: PlaneFill<T>,
@@ -1390,7 +1502,7 @@ fn read_stored_planes<R: RangeRead, T: Copy>(
         for tr in row0 / l.tile_height..=last_row / l.tile_height {
             for tc in col0 / l.tile_width..=last_col / l.tile_width {
                 let idx = tr * l.tiles_across() + tc;
-                if let Some(mask) = &l.mask {
+                if let Some(LevelMask::Internal(mask)) = &l.mask {
                     // gdal reads mask tiles with no bytes as all zero
                     if mask.tile_byte_counts[idx] == 0 {
                         continue;
@@ -1410,7 +1522,7 @@ fn read_stored_planes<R: RangeRead, T: Copy>(
         ranges.extend(mask_ranges);
         // one call for every touched tile, so a multiplexing
         // transport fetches them concurrently
-        let mut fetched = source.read_ranges(&ranges)?;
+        let mut fetched = files[l.file].read_ranges(&ranges)?;
         let mut stored_masks = fetched.split_off(stored_image_count).into_iter();
         let mut stored_images = fetched.into_iter();
         for (tc, tr) in tiles {
@@ -1429,7 +1541,8 @@ fn read_stored_planes<R: RangeRead, T: Copy>(
                 planes.push(values);
             }
             let mut values = pixel_interleaved(planes);
-            if let (Some(mask), Some(stored)) = (&l.mask, stored_masks.next()) {
+            if let (Some(LevelMask::Internal(mask)), Some(stored)) = (&l.mask, stored_masks.next())
+            {
                 blank_masked_pixels(l, mask, (stored, stored_rows), &mut values, fill.absent)?;
             }
             for (band, plane) in out.iter_mut().enumerate() {
@@ -2116,6 +2229,7 @@ fn parse_layout<R: RangeRead>(
         nodata,
         palette,
         mask: None,
+        file: 0,
         striped,
         band_interleaved,
         south_up: false,
@@ -2227,7 +2341,11 @@ impl<R: RangeRead> GeoTiffDirectories<R> {
             cols,
             rows,
         };
-        read_typed(&self.source, &directory.layout, window)
+        read_typed(
+            std::slice::from_ref(&self.source),
+            &directory.layout,
+            window,
+        )
     }
 }
 
@@ -3761,12 +3879,14 @@ mod tests {
         })
         .unwrap();
         let level = &reader.levels()[0];
-        let mask = level.mask.as_ref().unwrap();
+        let Some(LevelMask::Internal(mask)) = &level.mask else {
+            panic!("level 0 has no internal mask");
+        };
         let tile_bytes = (level.tile_byte_counts[4] + mask.tile_byte_counts[4]) as usize;
 
-        let before = reader.source.fetched.get();
+        let before = reader.files[0].fetched.get();
         assert_masked_window(&reader, 0, (33, 33, 4, 4), |col, _row| col < 40);
-        assert_eq!(reader.source.fetched.get() - before, tile_bytes);
+        assert_eq!(reader.files[0].fetched.get() - before, tile_bytes);
     }
 
     struct NoEmptyRanges<'a>(&'a [u8]);
