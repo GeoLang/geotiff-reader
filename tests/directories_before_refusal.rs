@@ -6,7 +6,7 @@ const GRID_THEN_UNGEOREFERENCED_OVERVIEW: &[u8] =
     include_bytes!("data/grid_then_ungeoreferenced_overview.tif");
 const GRID_THEN_UNGEOREFERENCED_OVERVIEW_THEN_GRID: &[u8] =
     include_bytes!("data/grid_then_ungeoreferenced_overview_then_grid.tif");
-const GRID_THEN_PACKBITS_GRID: &[u8] = include_bytes!("data/grid_then_packbits_grid.tif");
+const GRID_THEN_LERC_GRID: &[u8] = include_bytes!("data/grid_then_lerc_grid.tif");
 const GRID_THEN_MALFORMED_GDAL_METADATA: &[u8] =
     include_bytes!("data/grid_then_malformed_gdal_metadata.tif");
 const GRID_THEN_NEXT_IFD_PAST_END: &[u8] = include_bytes!("data/grid_then_next_ifd_past_end.tif");
@@ -109,9 +109,9 @@ fn an_ifd_proj_stops_at_after_a_grid_returns_the_grid_and_the_refusal() {
 fn an_ifd_proj_reads_and_geotiff_reader_cannot_raises_after_a_grid() {
     for (file, tiff, error_text) in [
         (
-            "grid_then_packbits_grid.tif",
-            GRID_THEN_PACKBITS_GRID,
-            "compression 32773 not supported",
+            "grid_then_lerc_grid.tif",
+            GRID_THEN_LERC_GRID,
+            "compression 34887 not supported",
         ),
         (
             "grid_then_malformed_gdal_metadata.tif",

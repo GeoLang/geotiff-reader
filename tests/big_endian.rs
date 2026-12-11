@@ -71,7 +71,7 @@ fn assert_directories_match(big_endian: &[u8], little_endian: &[u8], file: &str)
 fn assert_cog_levels_match(big_endian: &[u8], little_endian: &[u8], file: &str) {
     let big_reader = CogReader::open(big_endian).unwrap();
     let little_reader = CogReader::open(little_endian).unwrap();
-    let (big_meta, little_meta) = (big_reader.meta(), little_reader.meta());
+    let (big_meta, little_meta) = (big_reader.meta().unwrap(), little_reader.meta().unwrap());
     assert_eq!(
         (big_meta.origin_x, big_meta.origin_y),
         (little_meta.origin_x, little_meta.origin_y),
@@ -148,7 +148,7 @@ fn proj_big_endian_grids_read_as_their_little_endian_twins() {
             "{file}"
         );
         // geotiff PixelIsPoint moves the tiepoint at 4, 55 to the corner of its pixel
-        let meta = CogReader::open(big_endian).unwrap().meta().clone();
+        let meta = CogReader::open(big_endian).unwrap().meta().unwrap().clone();
         assert_eq!((meta.origin_x, meta.origin_y), (3.5, 55.5), "{file}");
     }
 }

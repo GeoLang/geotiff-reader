@@ -1,6 +1,7 @@
 use crate::Error;
 use crate::geotiff::{
-    ByteOrder, GeoKeyDirectory, GeoTiffMetadata, Sample, SampleFormat, check_nodata, geo_metadata,
+    ByteOrder, GT_RASTER_TYPE_KEY, GeoKeyDirectory, GeoTiffMetadata, RASTER_PIXEL_IS_POINT, Sample,
+    SampleFormat, check_nodata, geo_metadata, pixel_is_area_keys,
 };
 use std::io;
 
@@ -86,6 +87,7 @@ pub struct CogLevel {
     mask: Option<TransparencyMask>,
     striped: bool,
     band_interleaved: bool,
+    south_up: bool,
     jpeg: Option<JpegBlocks>,
     byte_order: ByteOrder,
 }
@@ -121,8 +123,12 @@ impl CogLevel {
         self.samples / self.block_planes()
     }
 
+    fn block_row_bytes(&self) -> usize {
+        packed_row_bytes(self.tile_width * self.block_samples(), self.bits)
+    }
+
     fn block_bytes(&self) -> usize {
-        self.tile_width * self.tile_height * self.block_samples() * (self.bits / 8) as usize
+        self.block_row_bytes() * self.tile_height
     }
 
     fn stored_rows(&self, tile_row: usize) -> usize {
@@ -135,8 +141,8 @@ impl CogLevel {
     }
 
     pub fn sample_format(&self) -> SampleFormat {
-        SampleFormat::from_tiff(self.bits as u16, self.format as u16)
-            .expect("parse_ifd accepts only bit depth and format pairs SampleFormat names")
+        read_format(self.bits, self.format)
+            .expect("parse_layout accepts only bit depth and format pairs read_format names")
     }
 
     pub fn compression(&self) -> u16 {
@@ -160,6 +166,34 @@ impl CogLevel {
     }
 }
 
+// tiff packs each row of samples narrower than a byte, or of 12 bits, into whole bytes
+fn packed_row_bytes(row_samples: usize, bits: u32) -> usize {
+    (row_samples * bits as usize).div_ceil(8)
+}
+
+fn read_format(bits: u32, format: u32) -> Option<SampleFormat> {
+    match (format, bits) {
+        // gdal NBITS packs unsigned samples, read widened to the next whole type as gdal reads them
+        (1, 1..=7) => Some(SampleFormat::U8),
+        (1, 9..=15) => Some(SampleFormat::U16),
+        (1, 17..=31) => Some(SampleFormat::U32),
+        (3, 16) => Some(SampleFormat::F32),
+        _ => SampleFormat::from_tiff(u16::try_from(bits).ok()?, u16::try_from(format).ok()?),
+    }
+}
+
+fn unread_layout(bits: u32, format: u32) -> String {
+    // tiff SampleFormat 5 and 6 are complex integer and complex float, two parts per sample
+    let name = match (format, bits) {
+        (1, 64) => "UInt64".to_string(),
+        (2, 64) => "Int64".to_string(),
+        (5, _) => format!("CInt{}", bits / 2),
+        (6, _) => format!("CFloat{}", bits / 2),
+        _ => format!("{bits} bit samples of SampleFormat {format}"),
+    };
+    format!("unsupported sample layout: {name} samples are not read")
+}
+
 #[derive(Debug, Clone)]
 struct TransparencyMask {
     width: usize,
@@ -175,7 +209,8 @@ struct TransparencyMask {
 pub struct CogReader<R: RangeRead> {
     source: R,
     levels: Vec<CogLevel>,
-    meta: GeoTiffMetadata,
+    georeferencing: Georeferencing,
+    geo_keys: GeoKeyDirectory,
 }
 
 struct IfdEntry {
@@ -347,13 +382,29 @@ fn parse_mask_ifd<R: RangeRead>(source: &R, ifd: &Ifd) -> Result<TransparencyMas
              order 1"
         )));
     }
+    let width = ifd.integer(256, 0)? as usize;
+    let height = ifd.integer(257, 0)? as usize;
+    let striped = ifd.entry(322).is_none() && ifd.entry(323).is_none();
+    // gdal writes the mask of a striped image in strips of the image's RowsPerStrip
+    let (tile_width, tile_height, offsets_tag, byte_counts_tag) = match striped {
+        true => {
+            let rows_per_strip = ifd.integer(278, u64::from(u32::MAX))?;
+            (width, rows_per_strip.min(height as u64) as usize, 273, 279)
+        }
+        false => (
+            ifd.integer(322, 0)? as usize,
+            ifd.integer(323, 0)? as usize,
+            324,
+            325,
+        ),
+    };
     Ok(TransparencyMask {
-        width: ifd.integer(256, 0)? as usize,
-        height: ifd.integer(257, 0)? as usize,
-        tile_width: ifd.integer(322, 0)? as usize,
-        tile_height: ifd.integer(323, 0)? as usize,
-        tile_offsets: ifd.integers(source, 324)?,
-        tile_byte_counts: ifd.integers(source, 325)?,
+        width,
+        height,
+        tile_width,
+        tile_height,
+        tile_offsets: ifd.integers(source, offsets_tag)?,
+        tile_byte_counts: ifd.integers(source, byte_counts_tag)?,
         compression: compression as u16,
         bits: bits as u32,
     })
@@ -399,7 +450,12 @@ fn attach_masks(levels: &mut [CogLevel], masks: Vec<TransparencyMask>) -> Result
 
 fn decompressed_tile(compression: u16, bytes: Vec<u8>, expected: usize) -> Result<Vec<u8>, Error> {
     let raw = match compression {
-        1 => bytes,
+        // gdal fills strips nothing wrote at full strip height when it closes a file, and libtiff reads only the bytes it needs
+        1 => {
+            let mut bytes = bytes;
+            bytes.truncate(expected);
+            bytes
+        }
         5 => weezl::decode::Decoder::with_tiff_size_switch(weezl::BitOrder::Msb, 8)
             .decode(&bytes)
             .map_err(|error| Error::Format(format!("lzw tile: {error}")))?,
@@ -420,9 +476,52 @@ fn decompressed_tile(compression: u16, bytes: Vec<u8>, expected: usize) -> Resul
                 .map_err(|error| Error::Format(format!("zstd tile: {error}")))?;
             out
         }
+        32773 => packbits_decoded(&bytes, expected)?,
+        // libtiff COMPRESSION_LZMA writes each block as an xz stream
+        34925 => {
+            use std::io::Read;
+            let mut out = Vec::with_capacity(expected);
+            lzma_rust2::XzReader::new(bytes.as_slice(), false)
+                .take(expected as u64 + 1)
+                .read_to_end(&mut out)
+                .map_err(|error| Error::Format(format!("lzma tile: {error}")))?;
+            out
+        }
         other => return Err(Error::Format(format!("compression {other} unsupported"))),
     };
     checked_length(raw, expected)
+}
+
+fn packbits_decoded(bytes: &[u8], expected: usize) -> Result<Vec<u8>, Error> {
+    let truncated = || Error::Format("packbits tile ends inside a run".into());
+    let mut out = Vec::with_capacity(expected);
+    let mut at = 0;
+    // libtiff PackBitsDecode stops once the block is full and ignores the bytes after it
+    while at < bytes.len() && out.len() < expected {
+        let header = bytes[at] as i8;
+        at += 1;
+        match header {
+            0.. => {
+                let literal = bytes
+                    .get(at..at + header as usize + 1)
+                    .ok_or_else(truncated)?;
+                out.extend_from_slice(literal);
+                at += literal.len();
+            }
+            // packbits header -128 is a no-op
+            -128 => {}
+            _ => {
+                let value = *bytes.get(at).ok_or_else(truncated)?;
+                out.extend(std::iter::repeat_n(
+                    value,
+                    1 + header.unsigned_abs() as usize,
+                ));
+                at += 1;
+            }
+        }
+    }
+    out.truncate(expected);
+    Ok(out)
 }
 
 fn checked_length(raw: Vec<u8>, expected: usize) -> Result<Vec<u8>, Error> {
@@ -553,12 +652,12 @@ fn webp_pixels(block: Vec<u8>, samples: usize) -> Result<Vec<u8>, Error> {
 fn blank_masked_pixels<T: Copy>(
     l: &CogLevel,
     mask: &TransparencyMask,
-    stored: Vec<u8>,
+    (stored, stored_rows): (Vec<u8>, usize),
     values: &mut [T],
     absent: T,
 ) -> Result<(), Error> {
-    let row_bytes = (l.tile_width * mask.bits as usize).div_ceil(8);
-    let opacity = decompressed_tile(mask.compression, stored, row_bytes * l.tile_height)?;
+    let row_bytes = packed_row_bytes(l.tile_width, mask.bits);
+    let opacity = decompressed_tile(mask.compression, stored, row_bytes * stored_rows)?;
     for (pixel, pixel_samples) in values.chunks_exact_mut(l.samples).enumerate() {
         let (row, col) = (pixel / l.tile_width, pixel % l.tile_width);
         let row_start = row * row_bytes;
@@ -657,7 +756,7 @@ impl<R: RangeRead> CogReader<R> {
     pub fn open(source: R) -> Result<Self, Error> {
         let mut levels = Vec::new();
         let mut masks = Vec::new();
-        let mut meta: Option<GeoTiffMetadata> = None;
+        let mut full_resolution: Option<FullResolution> = None;
         for ifd in IfdChain::open(&source)? {
             let ifd = ifd?;
             // tiff NewSubfileType bit 2 marks transparency masks
@@ -665,18 +764,24 @@ impl<R: RangeRead> CogReader<R> {
                 masks.push(parse_mask_ifd(&source, &ifd)?);
                 continue;
             }
-            let (level, level_meta) = parse_ifd(&source, &ifd, levels.first())?;
-            levels.push(level);
-            meta = meta.or(level_meta);
+            match &full_resolution {
+                None => {
+                    let parsed = parse_full_resolution_ifd(&source, &ifd)?;
+                    levels.push(parsed.level.clone());
+                    full_resolution = Some(parsed);
+                }
+                Some(full) => levels.push(parse_overview_ifd(&source, &ifd, &full.level)?),
+            }
         }
-        if levels.is_empty() {
+        let Some(full) = full_resolution else {
             return Err(Error::Format("tiff has no ifd".into()));
-        }
+        };
         attach_masks(&mut levels, masks)?;
         Ok(CogReader {
             source,
             levels,
-            meta: meta.expect("meta set with first level"),
+            georeferencing: full.georeferencing,
+            geo_keys: full.geo_keys,
         })
     }
 
@@ -684,8 +789,31 @@ impl<R: RangeRead> CogReader<R> {
         &self.levels
     }
 
-    pub fn meta(&self) -> &GeoTiffMetadata {
-        &self.meta
+    pub fn meta(&self) -> Result<&GeoTiffMetadata, Error> {
+        let reason = match &self.georeferencing {
+            Georeferencing::Grid(meta) => return Ok(meta),
+            Georeferencing::Rotated(_) => {
+                "has a rotated or east-west flipped ModelTransformation".to_string()
+            }
+            Georeferencing::Tiepoints(tiepoints) => format!(
+                "is georeferenced by {} ground control points and no geotransform",
+                tiepoints.len()
+            ),
+            Georeferencing::Rpc => "is georeferenced by RPCs and no geotransform".to_string(),
+            Georeferencing::Missing => "has no georeferencing".to_string(),
+        };
+        Err(Error::Unsupported(format!(
+            "the tiff {reason}, and a pixel grid needs a ModelPixelScale with a ModelTiepoint, or \
+             a ModelTransformation without rotation"
+        )))
+    }
+
+    pub fn georeferencing(&self) -> &Georeferencing {
+        &self.georeferencing
+    }
+
+    pub fn geo_keys(&self) -> &GeoKeyDirectory {
+        &self.geo_keys
     }
 
     pub fn select_level(&self, target_pixel_width: f64) -> usize {
@@ -895,6 +1023,45 @@ fn read_planes<R: RangeRead, T: Copy>(
     fill: PlaneFill<T>,
     decode: impl Fn(Vec<u8>, usize) -> Result<Vec<T>, Error>,
 ) -> Result<Vec<Vec<T>>, Error> {
+    if !l.south_up {
+        return read_stored_planes(source, l, window, fill, decode);
+    }
+    let PixelWindow {
+        col0,
+        row0,
+        cols,
+        rows,
+    } = window;
+    let mut out = vec![vec![fill.absent; cols * rows]; l.samples];
+    // window row r is stored row height - 1 - row0 - r in a south-up file
+    let stored_start = l.height.saturating_sub(row0 + rows);
+    let stored_end = l.height.saturating_sub(row0);
+    if stored_start >= stored_end {
+        return Ok(out);
+    }
+    let stored_window = PixelWindow {
+        col0,
+        row0: stored_start,
+        cols,
+        rows: stored_end - stored_start,
+    };
+    let stored = read_stored_planes(source, l, stored_window, fill, decode)?;
+    for (plane, stored_plane) in out.iter_mut().zip(stored) {
+        for (index, stored_row) in stored_plane.chunks_exact(cols).enumerate() {
+            let row = l.height - 1 - row0 - (stored_start + index);
+            plane[row * cols..(row + 1) * cols].copy_from_slice(stored_row);
+        }
+    }
+    Ok(out)
+}
+
+fn read_stored_planes<R: RangeRead, T: Copy>(
+    source: &R,
+    l: &CogLevel,
+    window: PixelWindow,
+    fill: PlaneFill<T>,
+    decode: impl Fn(Vec<u8>, usize) -> Result<Vec<T>, Error>,
+) -> Result<Vec<Vec<T>>, Error> {
     let PixelWindow {
         col0,
         row0,
@@ -952,7 +1119,7 @@ fn read_planes<R: RangeRead, T: Copy>(
             }
             let mut values = pixel_interleaved(planes);
             if let (Some(mask), Some(stored)) = (&l.mask, stored_masks.next()) {
-                blank_masked_pixels(l, mask, stored, &mut values, fill.absent)?;
+                blank_masked_pixels(l, mask, (stored, stored_rows), &mut values, fill.absent)?;
             }
             for (band, plane) in out.iter_mut().enumerate() {
                 copy_tile(&values, l, band, (tc, tr), window, plane);
@@ -963,15 +1130,23 @@ fn read_planes<R: RangeRead, T: Copy>(
 }
 
 fn unpacked_tile(l: &CogLevel, bytes: Vec<u8>, rows: usize) -> Result<Vec<u8>, Error> {
-    let sample = (l.bits / 8) as usize;
     let samples = l.block_samples();
-    let expected = l.tile_width * rows * samples * sample;
+    let expected = l.block_row_bytes() * rows;
     let mut raw = match (&l.jpeg, l.compression) {
         (Some(jpeg), _) => checked_length(jpeg_pixels(jpeg, bytes)?, expected)?,
         // libtiff COMPRESSION_WEBP
         (None, 50001) => checked_length(webp_pixels(bytes, samples)?, expected)?,
         (None, compression) => decompressed_tile(compression, bytes, expected)?,
     };
+    if !l.bits.is_multiple_of(8) {
+        return Ok(unpacked_bits(
+            &raw,
+            l.tile_width * samples,
+            l.bits,
+            l.sample_format(),
+        ));
+    }
+    let sample = (l.bits / 8) as usize;
     // libtiff swaps samples before horizontal accumulation, and fpAcc byte planes run most significant first in either byte order
     if l.predictor != 3 {
         l.byte_order.swap_to_little_endian(&mut raw, sample);
@@ -982,7 +1157,48 @@ fn unpacked_tile(l: &CogLevel, bytes: Vec<u8>, rows: usize) -> Result<Vec<u8>, E
         3 => raw = undo_fp(&raw, l.tile_width * samples, samples, sample),
         other => return Err(Error::Format(format!("predictor {other} unsupported"))),
     }
+    if (l.format, l.bits) == (3, 16) {
+        return Ok(raw
+            .chunks_exact(2)
+            .flat_map(|half| f32_of_half(u16::from_le_bytes([half[0], half[1]])).to_le_bytes())
+            .collect());
+    }
     Ok(raw)
+}
+
+fn unpacked_bits(raw: &[u8], row_samples: usize, bits: u32, format: SampleFormat) -> Vec<u8> {
+    let bits = bits as usize;
+    let mut out = Vec::with_capacity(raw.len() * 8 / bits * format.bytes() as usize);
+    // gdal packs NBITS samples most significant bit first, each row starting on a new byte
+    for row in raw.chunks_exact(packed_row_bytes(row_samples, bits as u32)) {
+        for first_bit in (0..row_samples).map(|index| index * bits) {
+            let value = (first_bit..first_bit + bits).fold(0u32, |value, bit| {
+                (value << 1) | u32::from(row[bit / 8] >> (7 - bit % 8) & 1)
+            });
+            match format {
+                SampleFormat::U8 => out.push(value as u8),
+                SampleFormat::U16 => out.extend_from_slice(&(value as u16).to_le_bytes()),
+                SampleFormat::U32 => out.extend_from_slice(&value.to_le_bytes()),
+                other => unreachable!(
+                    "read_format widens packed samples to u8, u16 or u32, not {other:?}"
+                ),
+            }
+        }
+    }
+    out
+}
+
+fn f32_of_half(half: u16) -> f32 {
+    // ieee 754 binary16: a sign bit, 5 exponent bits biased by 15 and 10 fraction bits
+    let sign = if half & 0x8000 != 0 { -1.0 } else { 1.0 };
+    let exponent = i32::from((half >> 10) & 0x1f);
+    let fraction = f32::from(half & 0x3ff);
+    sign * match exponent {
+        0 => fraction * 2f32.powi(-24),
+        0x1f if fraction == 0.0 => f32::INFINITY,
+        0x1f => f32::NAN,
+        _ => (1.0 + fraction / 1024.0) * 2f32.powi(exponent - 15),
+    }
 }
 
 fn decode_tile(l: &CogLevel, bytes: Vec<u8>, rows: usize) -> Result<Vec<f64>, Error> {
@@ -1205,52 +1421,148 @@ fn read_geo_keys<R: RangeRead>(source: &R, ifd: &Ifd) -> Result<GeoKeyDirectory,
     )
 }
 
-fn parse_ifd<R: RangeRead>(
-    source: &R,
-    ifd: &Ifd,
-    full_resolution: Option<&CogLevel>,
-) -> Result<(CogLevel, Option<GeoTiffMetadata>), Error> {
-    let scale = ifd.entry(33550);
-    let tiepoint = ifd.entry(33922);
-    let (pixel_size, meta) = match (full_resolution, scale, tiepoint) {
-        (None, Some(scale), Some(tiepoint)) => {
-            let meta = geo_metadata(
+#[derive(Debug, Clone)]
+pub enum Georeferencing {
+    Grid(GeoTiffMetadata),
+    // gdal's geotransform order: origin x, pixel width, row rotation, origin y, column rotation, pixel height
+    Rotated([f64; 6]),
+    Tiepoints(Vec<[f64; 6]>),
+    Rpc,
+    Missing,
+}
+
+struct FullResolution {
+    level: CogLevel,
+    georeferencing: Georeferencing,
+    geo_keys: GeoKeyDirectory,
+}
+
+const RPC_COEFFICIENT_TAG: u16 = 50844;
+
+fn parse_full_resolution_ifd<R: RangeRead>(source: &R, ifd: &Ifd) -> Result<FullResolution, Error> {
+    let geo_keys = read_geo_keys(source, ifd)?;
+    let height = ifd.integer(257, 0)? as usize;
+    let tiepoints = doubles_tag(source, ifd, 33922)?.unwrap_or_default();
+    // geotiff ModelTiepoint lists raster I, J, K and model X, Y, Z for each tiepoint
+    if tiepoints.len() % 6 != 0 {
+        return Err(Error::Unsupported(format!(
+            "ModelTiepoint holds {} values, and geotiff stores six per tiepoint",
+            tiepoints.len()
+        )));
+    }
+    let transformation =
+        fixed_doubles::<16>(doubles_tag(source, ifd, 34264)?, "ModelTransformation")?;
+    let (georeferencing, south_up) = match (ifd.entry(33550), ifd.entry(33922), transformation) {
+        (Some(scale), Some(tiepoint), _) => (
+            Georeferencing::Grid(geo_metadata(
                 ifd.byte_order,
                 &ifd.bytes(source, scale)?,
                 &ifd.bytes(source, tiepoint)?,
-                read_geo_keys(source, ifd)?,
-            );
-            ((meta.pixel_width, meta.pixel_height), Some(meta))
+                geo_keys.clone(),
+            )),
+            false,
+        ),
+        (_, _, Some(matrix)) => {
+            let georeferencing = transformation_georeferencing(matrix, height, &geo_keys);
+            // geotiff ModelTransformation element 5 is the row step, positive when rows run south
+            let south_up = matches!(georeferencing, Georeferencing::Grid(_)) && matrix[5] > 0.0;
+            (georeferencing, south_up)
         }
-        (None, _, _) => {
-            return Err(Error::Format(
-                "full resolution ifd has no ModelPixelScale and ModelTiepoint tags".into(),
-            ));
-        }
-        (Some(_), Some(scale), _) => {
+        (_, Some(_), None) => (
+            Georeferencing::Tiepoints(
+                tiepoints
+                    .chunks_exact(6)
+                    .map(|tiepoint| tiepoint.try_into().expect("chunks of six"))
+                    .collect(),
+            ),
+            false,
+        ),
+        _ if ifd.entry(RPC_COEFFICIENT_TAG).is_some() => (Georeferencing::Rpc, false),
+        _ => (Georeferencing::Missing, false),
+    };
+    let pixel_size = match &georeferencing {
+        Georeferencing::Grid(meta) => (meta.pixel_width, meta.pixel_height),
+        // gdal gives a file without a geotransform pixels of one unit
+        _ => (1.0, 1.0),
+    };
+    let mut level = parse_layout(source, ifd, pixel_size)?;
+    level.south_up = south_up;
+    Ok(FullResolution {
+        level,
+        georeferencing,
+        geo_keys,
+    })
+}
+
+fn transformation_georeferencing(
+    matrix: [f64; 16],
+    height: usize,
+    geo_keys: &GeoKeyDirectory,
+) -> Georeferencing {
+    // geotiff ModelTransformation maps raster I, J to model X = a I + b J + d and Y = e I + f J + h
+    let mut geotransform = [
+        matrix[3], matrix[0], matrix[1], matrix[7], matrix[4], matrix[5],
+    ];
+    let pixel_is_point = geo_keys.short(GT_RASTER_TYPE_KEY) == Some(RASTER_PIXEL_IS_POINT);
+    if pixel_is_point {
+        // gdal moves a RasterPixelIsPoint transformation half a pixel to the pixel corner
+        geotransform[0] -= (geotransform[1] + geotransform[2]) / 2.0;
+        geotransform[3] -= (geotransform[4] + geotransform[5]) / 2.0;
+    }
+    let [
+        origin_x,
+        pixel_width,
+        row_rotation,
+        origin_y,
+        column_rotation,
+        pixel_height,
+    ] = geotransform;
+    if row_rotation != 0.0 || column_rotation != 0.0 || pixel_width <= 0.0 || pixel_height == 0.0 {
+        return Georeferencing::Rotated(geotransform);
+    }
+    // geotiff stores the southernmost row of a south-up file first
+    let north_y = match pixel_height > 0.0 {
+        true => origin_y + height as f64 * pixel_height,
+        false => origin_y,
+    };
+    Georeferencing::Grid(GeoTiffMetadata {
+        origin_x,
+        origin_y: north_y,
+        pixel_width,
+        pixel_height: pixel_height.abs(),
+        geo_keys: pixel_is_area_keys(geo_keys.clone()),
+    })
+}
+
+fn parse_overview_ifd<R: RangeRead>(
+    source: &R,
+    ifd: &Ifd,
+    full: &CogLevel,
+) -> Result<CogLevel, Error> {
+    let pixel_size = match ifd.entry(33550) {
+        Some(scale) => {
             let scale = ifd.bytes(source, scale)?;
             let scale_along = |off: usize| ifd.byte_order.double(&scale[off..]);
-            ((scale_along(0), scale_along(8)), None)
+            (scale_along(0), scale_along(8))
         }
         // gdal writes no ModelPixelScale on overview ifds
-        (Some(full), None, _) => {
+        None => {
             let width = ifd.integer(256, 0)? as f64;
             let height = ifd.integer(257, 0)? as f64;
             (
-                (
-                    full.pixel_width * full.width as f64 / width,
-                    full.pixel_height * full.height as f64 / height,
-                ),
-                None,
+                full.pixel_width * full.width as f64 / width,
+                full.pixel_height * full.height as f64 / height,
             )
         }
     };
-    Ok((parse_layout(source, ifd, pixel_size)?, meta))
+    let mut level = parse_layout(source, ifd, pixel_size)?;
+    level.south_up = full.south_up;
+    Ok(level)
 }
 
 // libtiff _TIFFBuiltinCODECS lists these codecs, and geotiff-reader decodes none of them
-const LIBTIFF_CODECS_GEOTIFF_READER_LACKS: [u64; 14] = [
-    2, 3, 4, 32766, 32771, 32773, 32809, 32909, 32946, 34661, 34676, 34677, 34887, 34925,
+const LIBTIFF_CODECS_GEOTIFF_READER_LACKS: [u64; 12] = [
+    2, 3, 4, 32766, 32771, 32809, 32909, 32946, 34661, 34676, 34677, 34887,
 ];
 
 fn parse_layout<R: RangeRead>(
@@ -1312,10 +1624,10 @@ fn parse_layout<R: RangeRead>(
              and CogReader needs a tile or strip size above zero"
         )));
     }
-    if !matches!(compression, 1 | 5 | 7 | 8 | 50000 | 50001) {
+    if !matches!(compression, 1 | 5 | 7 | 8 | 32773 | 34925 | 50000 | 50001) {
         let message = format!(
             "compression {compression} not supported, only uncompressed (1), lzw (5), jpeg (7), \
-             deflate (8), zstd (50000) and webp (50001)"
+             deflate (8), packbits (32773), lzma (34925), zstd (50000) and webp (50001)"
         );
         // proj nextGrid refuses old-style jpeg (6) and codecs missing from libtiff _TIFFBuiltinCODECS
         return Err(
@@ -1365,24 +1677,19 @@ fn parse_layout<R: RangeRead>(
     } else {
         None
     };
-    let known = matches!(
-        (format, bits),
-        (1, 8) | (1, 16) | (1, 32) | (2, 8) | (2, 16) | (2, 32) | (3, 32) | (3, 64)
-    );
-    if !known {
-        return Err(Error::Format(format!(
-            "unsupported sample layout: {bits} bits format {format}"
-        )));
+    if read_format(bits, format).is_none() {
+        return Err(Error::Format(unread_layout(bits, format)));
     }
     // libtiff PredictorSetup takes horizontal differencing on 8, 16, 32 and 64 bit samples of any format
     let predictor_ok = match predictor {
-        1 | 2 => true,
+        1 => true,
+        2 => bits.is_multiple_of(8),
         3 => format == 3,
         _ => false,
     };
     if !predictor_ok {
         return Err(Error::Unsupported(format!(
-            "predictor {predictor} not supported for sample format {format}"
+            "predictor {predictor} not supported for {bits} bit samples of sample format {format}"
         )));
     }
 
@@ -1396,7 +1703,7 @@ fn parse_layout<R: RangeRead>(
             .collect();
         // gdal GTiffDataset narrows GDAL_NODATA to float on 32 bit float bands, as grids.cpp GTiffGrid does
         text.trim().parse::<f64>().ok().map(|value| {
-            if (format, bits) == (3, 32) {
+            if format == 3 && bits <= 32 {
                 f64::from(value as f32)
             } else {
                 value
@@ -1429,9 +1736,9 @@ fn parse_layout<R: RangeRead>(
         .checked_mul(height.div_ceil(tile_h))
         .and_then(|blocks| blocks.checked_mul(planes));
     let block_bytes = tile_w
-        .checked_mul(tile_h)
-        .and_then(|pixels| pixels.checked_mul(block_samples as usize))
-        .and_then(|values| values.checked_mul(bits as usize / 8));
+        .checked_mul(block_samples as usize)
+        .and_then(|row_samples| row_samples.checked_mul(bits as usize))
+        .and_then(|row_bits| row_bits.div_ceil(8).checked_mul(tile_h));
     let (Some(expected_tiles), Some(_)) = (expected_tiles, block_bytes) else {
         return Err(Error::Format(format!(
             "a {width} by {height} ifd in {tile_w} by {tile_h} blocks of {samples} samples counts \
@@ -1466,6 +1773,7 @@ fn parse_layout<R: RangeRead>(
         mask: None,
         striped,
         band_interleaved,
+        south_up: false,
         jpeg,
         byte_order: ifd.byte_order,
     })
@@ -2409,7 +2717,7 @@ mod tests {
             .collect();
         let tiff = build_bigtiff_u16(width as u32, height as u32, side as u32, &tiles);
         let reader = CogReader::open(tiff.as_slice()).unwrap();
-        assert_eq!(reader.meta().geo_keys.epsg(), Some(4326));
+        assert_eq!(reader.meta().unwrap().geo_keys.epsg(), Some(4326));
         assert_eq!(reader.levels()[0].nodata(), Some(9999.0));
         let got = reader.read_window(0, 0, 0, width, height).unwrap();
         for (index, (&read, &stored)) in got.iter().zip(&values).enumerate() {
@@ -3185,14 +3493,14 @@ mod tests {
         let mut area = build_gdal_shaped_tiff(&images, PIXEL_IS_AREA);
         set_tiepoint_raster_position(&mut area, 10.0, 4.0);
         let reader = CogReader::open(area.as_slice()).unwrap();
-        assert_eq!(reader.meta().origin_x, 2.0);
-        assert_eq!(reader.meta().origin_y, 48.0);
+        assert_eq!(reader.meta().unwrap().origin_x, 2.0);
+        assert_eq!(reader.meta().unwrap().origin_y, 48.0);
 
         let mut point = build_gdal_shaped_tiff(&images, PIXEL_IS_POINT);
         set_tiepoint_raster_position(&mut point, 10.0, 4.0);
         let reader = CogReader::open(point.as_slice()).unwrap();
-        assert_eq!(reader.meta().origin_x, 1.75);
-        assert_eq!(reader.meta().origin_y, 48.125);
+        assert_eq!(reader.meta().unwrap().origin_x, 1.75);
+        assert_eq!(reader.meta().unwrap().origin_y, 48.125);
     }
 
     #[test]
@@ -3201,20 +3509,20 @@ mod tests {
 
         let point = build_gdal_shaped_tiff(&images, PIXEL_IS_POINT);
         let reader = CogReader::open(point.as_slice()).unwrap();
-        assert_eq!(reader.meta().origin_x, 6.75);
-        assert_eq!(reader.meta().origin_y, 47.125);
-        assert_eq!(reader.meta().pixel_width, 0.5);
-        assert_eq!(reader.meta().pixel_height, 0.25);
-        assert_eq!(reader.meta().geo_keys.epsg(), Some(4326));
+        assert_eq!(reader.meta().unwrap().origin_x, 6.75);
+        assert_eq!(reader.meta().unwrap().origin_y, 47.125);
+        assert_eq!(reader.meta().unwrap().pixel_width, 0.5);
+        assert_eq!(reader.meta().unwrap().pixel_height, 0.25);
+        assert_eq!(reader.meta().unwrap().geo_keys.epsg(), Some(4326));
 
         let area = build_gdal_shaped_tiff(&images, PIXEL_IS_AREA);
         let reader = CogReader::open(area.as_slice()).unwrap();
-        assert_eq!(reader.meta().origin_x, 7.0);
-        assert_eq!(reader.meta().origin_y, 47.0);
+        assert_eq!(reader.meta().unwrap().origin_x, 7.0);
+        assert_eq!(reader.meta().unwrap().origin_y, 47.0);
     }
 
     #[test]
-    fn a_full_resolution_ifd_without_geo_tags_is_an_error() {
+    fn a_tiepoint_without_a_pixel_scale_opens_and_has_no_pixel_grid() {
         let mut tiff = build_gdal_shaped_tiff(&[gdal_image(64, 64, 0, 10)], PIXEL_IS_AREA);
         let chain = ifd_chain(&tiff);
         let entry = chain[0].offset as usize + 2;
@@ -3223,8 +3531,12 @@ mod tests {
             .find(|&at| u16_at(&tiff, at) == 33550)
             .unwrap();
         tiff[scale_entry..scale_entry + 2].copy_from_slice(&33551u16.to_le_bytes());
-        let err = open_err(&tiff);
-        assert!(err.contains("ModelPixelScale"), "{err}");
+        let reader = CogReader::open(tiff.as_slice()).unwrap();
+        assert!(
+            matches!(reader.georeferencing(), Georeferencing::Tiepoints(points) if points.len() == 1)
+        );
+        let err = reader.meta().unwrap_err().to_string();
+        assert!(err.contains("1 ground control points"), "{err}");
     }
 
     fn splitmix(seed: u64, index: usize) -> [u8; 8] {
@@ -4433,8 +4745,71 @@ mod tests {
             blocks: vec![vec![0; 256]],
             striped: false,
         }]);
-        let err = open_err(&tiff);
-        assert!(err.contains("1 bits format 1"), "{err}");
+        let reader = CogReader::open(tiff.as_slice()).unwrap();
+        assert_eq!(reader.levels()[0].sample_format(), SampleFormat::U8);
+        assert_eq!(reader.read_window(0, 0, 0, 2, 2).unwrap(), vec![0.0; 4]);
+    }
+
+    #[test]
+    fn an_ifd_with_rpcs_and_no_geotransform_opens_without_a_pixel_grid() {
+        let mut entries = byte_image_entries((2, 2), 16, 1, 1, 1);
+        entries.retain(|entry| !matches!(entry.0, 33550 | 33922));
+        // geotiff RPCCoefficientTag holds 92 doubles
+        entries.push(doubles(RPC_COEFFICIENT_TAG, &[0.0; 92]));
+        let tiff = assemble_tiff(&[TestIfd {
+            entries,
+            blocks: vec![vec![7; 256]],
+            striped: false,
+        }]);
+        let reader = CogReader::open(tiff.as_slice()).unwrap();
+        assert!(matches!(reader.georeferencing(), Georeferencing::Rpc));
+        assert_eq!(reader.geo_keys().epsg(), Some(4326));
+        let err = reader.meta().unwrap_err().to_string();
+        assert!(err.contains("RPCs"), "{err}");
+        assert_eq!(reader.read_window(0, 0, 0, 2, 2).unwrap(), vec![7.0; 4]);
+    }
+
+    #[test]
+    fn packbits_runs_decode_as_the_tiff_6_specification_example() {
+        // tiff 6.0 section 9 packs these 24 bytes into the 15 below
+        let packed = [
+            0xFE, 0xAA, 0x02, 0x80, 0x00, 0x2A, 0xFD, 0xAA, 0x03, 0x80, 0x00, 0x2A, 0x22, 0xF7,
+            0xAA,
+        ];
+        let unpacked = [
+            0xAA, 0xAA, 0xAA, 0x80, 0x00, 0x2A, 0xAA, 0xAA, 0xAA, 0xAA, 0x80, 0x00, 0x2A, 0x22,
+            0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA,
+        ];
+        assert_eq!(packbits_decoded(&packed, 24).unwrap(), unpacked);
+        let err = packbits_decoded(&packed[..4], 24).unwrap_err().to_string();
+        assert!(err.contains("ends inside a run"), "{err}");
+    }
+
+    #[test]
+    fn half_floats_widen_exactly_including_subnormals_and_infinities() {
+        assert_eq!(f32_of_half(0x3C00), 1.0);
+        assert_eq!(f32_of_half(0xC000), -2.0);
+        assert_eq!(f32_of_half(0x7BFF), 65504.0);
+        assert_eq!(f32_of_half(0x0001), 2f32.powi(-24));
+        assert_eq!(f32_of_half(0x7C00), f32::INFINITY);
+        assert_eq!(f32_of_half(0xFC00), f32::NEG_INFINITY);
+        assert!(f32_of_half(0x7E00).is_nan());
+    }
+
+    #[test]
+    fn packed_rows_unpack_most_significant_bit_first_and_start_on_a_byte() {
+        // three 4 bit samples a row fill a byte and a half, and the next row starts on a new byte
+        let raw = [0x12, 0x30, 0xAB, 0xC0];
+        assert_eq!(
+            unpacked_bits(&raw, 3, 4, SampleFormat::U8),
+            [1, 2, 3, 10, 11, 12]
+        );
+        // two 12 bit samples a row fill three bytes
+        let raw = [0xFE, 0xDC, 0xBA];
+        assert_eq!(
+            unpacked_bits(&raw, 2, 12, SampleFormat::U16),
+            [0xEDu8, 0x0F, 0xBA, 0x0C]
+        );
     }
 
     #[test]

@@ -89,16 +89,15 @@ def gdal_metadata(grid_name):
 
 FIRST_GRID_SAMPLES = struct.pack("<4f", 1.5, -2.25, 3.0, 4.75)
 FIRST_GRID = (float32_grid(2, 2, gdal_metadata=gdal_metadata("first")), FIRST_GRID_SAMPLES)
-# packbits stores a literal run of n bytes as n - 1 followed by the bytes
-PACKBITS_SAMPLES = bytes([15]) + FIRST_GRID_SAMPLES
 UNGEOREFERENCED_OVERVIEW = (float32_grid(1, 1, georeferenced=False, new_subfile_type=1), struct.pack("<f", 0.5))
 THIRD_GRID = (float32_grid(2, 2, gdal_metadata=gdal_metadata("third")), FIRST_GRID_SAMPLES)
 
 FILES = {
     "grid_then_ungeoreferenced_overview.tif": tiff([FIRST_GRID, UNGEOREFERENCED_OVERVIEW]),
     "grid_then_ungeoreferenced_overview_then_grid.tif": tiff([FIRST_GRID, UNGEOREFERENCED_OVERVIEW, THIRD_GRID]),
-    "grid_then_packbits_grid.tif": tiff(
-        [FIRST_GRID, (float32_grid(2, 2, compression=32773, gdal_metadata=gdal_metadata("second")), PACKBITS_SAMPLES)]
+    # tiff compression 34887 is lerc, and the samples stay unread
+    "grid_then_lerc_grid.tif": tiff(
+        [FIRST_GRID, (float32_grid(2, 2, compression=34887, gdal_metadata=gdal_metadata("second")), FIRST_GRID_SAMPLES)]
     ),
     "grid_then_malformed_gdal_metadata.tif": tiff(
         [

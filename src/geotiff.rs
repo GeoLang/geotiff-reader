@@ -575,7 +575,7 @@ pub(crate) fn geo_metadata(
     byte_order: ByteOrder,
     pixel_scale: &[u8],
     tiepoint: &[u8],
-    mut geo_keys: GeoKeyDirectory,
+    geo_keys: GeoKeyDirectory,
 ) -> GeoTiffMetadata {
     let double_at = |values: &[u8], offset: usize| byte_order.double(&values[offset..]);
     let pixel_width = double_at(pixel_scale, 0);
@@ -588,12 +588,6 @@ pub(crate) fn geo_metadata(
         // geotiff RasterPixelIsPoint puts the tiepoint on the center of its pixel
         origin_x -= pixel_width / 2.0;
         origin_y += pixel_height / 2.0;
-        // writers put the tiepoint on the pixel corner, so a kept PixelIsPoint shifts the copy half a pixel
-        for key in &mut geo_keys.keys {
-            if key.id == GT_RASTER_TYPE_KEY {
-                key.value = GeoKeyValue::Short(RASTER_PIXEL_IS_AREA);
-            }
-        }
     }
 
     GeoTiffMetadata {
@@ -601,8 +595,18 @@ pub(crate) fn geo_metadata(
         origin_y,
         pixel_width,
         pixel_height,
-        geo_keys,
+        geo_keys: pixel_is_area_keys(geo_keys),
     }
+}
+
+pub(crate) fn pixel_is_area_keys(mut geo_keys: GeoKeyDirectory) -> GeoKeyDirectory {
+    // writers put the tiepoint on the pixel corner, so a kept PixelIsPoint shifts the copy half a pixel
+    for key in &mut geo_keys.keys {
+        if key.id == GT_RASTER_TYPE_KEY {
+            key.value = GeoKeyValue::Short(RASTER_PIXEL_IS_AREA);
+        }
+    }
+    geo_keys
 }
 
 fn read_shorts(byte_order: ByteOrder, data: &[u8], entry_off: usize) -> Result<Vec<u16>, Error> {

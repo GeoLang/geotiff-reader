@@ -4,6 +4,20 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-10
+
+### Changed
+
+- 2026-12-10: `CogReader::meta()` returns a `Result`. `CogReader::open` opens a file without ModelPixelScale and ModelTiepoint, `georeferencing()` says what it has instead, and `meta()` fails naming it.
+
+### Added
+
+- 2026-12-10: PackBits and LZMA blocks, unsigned samples of 1 to 31 bits read as u8, u16 or u32, 16 bit floats read as f32, striped transparency masks, and south-up files read north-up.
+
+### Fixed
+
+- 2026-12-10: an uncompressed last strip GDAL wrote at full strip height reads. It failed as a block of the wrong length.
+
 ## [0.1.1] - 2026-12-10
 
 ### Changed
