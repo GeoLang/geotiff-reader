@@ -161,6 +161,10 @@ impl CogLevel {
         self.palette.as_deref()
     }
 
+    pub fn masked(&self) -> bool {
+        self.mask.is_some()
+    }
+
     pub fn tiled(&self) -> bool {
         !self.striped
     }
@@ -880,6 +884,23 @@ impl<R: RangeRead> CogReader<R> {
         read_typed(&self.source, self.level_at(level)?, window)
     }
 
+    pub fn read_window_masked(
+        &self,
+        level: usize,
+        col0: usize,
+        row0: usize,
+        cols: usize,
+        rows: usize,
+    ) -> Result<MaskedSamples, Error> {
+        let window = PixelWindow {
+            col0,
+            row0,
+            cols,
+            rows,
+        };
+        read_masked(&self.source, self.level_at(level)?, window)
+    }
+
     fn level_at(&self, level: usize) -> Result<&CogLevel, Error> {
         self.levels
             .get(level)
@@ -982,6 +1003,81 @@ fn read_typed<R: RangeRead>(
             read_stored_bands(source, l, window, |values, _| TypedSamples::F64(values))
         }
     }
+}
+
+pub struct MaskedSamples {
+    pub bands: Vec<TypedSamples>,
+    pub valid: Vec<bool>,
+}
+
+fn read_masked<R: RangeRead>(
+    source: &R,
+    l: &CogLevel,
+    window: PixelWindow,
+) -> Result<MaskedSamples, Error> {
+    if l.mask.is_none() {
+        return Err(Error::Format(
+            "this level has no transparency mask to read".into(),
+        ));
+    }
+    match l.sample_format() {
+        SampleFormat::U8 => read_stored_masked(source, l, window, |values, nodata| {
+            TypedSamples::U8 { values, nodata }
+        }),
+        SampleFormat::I8 => read_stored_masked(source, l, window, |values, nodata| {
+            TypedSamples::I8 { values, nodata }
+        }),
+        SampleFormat::U16 => read_stored_masked(source, l, window, |values, nodata| {
+            TypedSamples::U16 { values, nodata }
+        }),
+        SampleFormat::I16 => read_stored_masked(source, l, window, |values, nodata| {
+            TypedSamples::I16 { values, nodata }
+        }),
+        SampleFormat::U32 => read_stored_masked(source, l, window, |values, nodata| {
+            TypedSamples::U32 { values, nodata }
+        }),
+        SampleFormat::I32 => read_stored_masked(source, l, window, |values, nodata| {
+            TypedSamples::I32 { values, nodata }
+        }),
+        SampleFormat::F32 => {
+            read_stored_masked(source, l, window, |values, _| TypedSamples::F32(values))
+        }
+        SampleFormat::F64 => {
+            read_stored_masked(source, l, window, |values, _| TypedSamples::F64(values))
+        }
+    }
+}
+
+fn read_stored_masked<R: RangeRead, T: Sample>(
+    source: &R,
+    l: &CogLevel,
+    window: PixelWindow,
+    band: impl Fn(Vec<T>, Option<T>) -> TypedSamples,
+) -> Result<MaskedSamples, Error> {
+    check_nodata(T::FORMAT, l.nodata)?;
+    let nodata = l.nodata.map(T::from_f64);
+    let fill = PlaneFill {
+        absent: None,
+        // gdal NullBlock fills image tiles with no bytes with nodata, or zero without one
+        empty_tile: Some(nodata.unwrap_or(T::from_f64(0.0))),
+    };
+    let planes = read_planes(source, l, window, fill, |bytes, rows| {
+        Ok(native_samples::<T>(&unpacked_tile(l, bytes, rows)?)
+            .into_iter()
+            .map(Some)
+            .collect())
+    })?;
+    let valid = planes[0].iter().map(Option::is_some).collect();
+    // Sample::from_f64 sends NaN to 0 for integer types
+    let absent = nodata.unwrap_or(T::from_f64(f64::NAN));
+    let bands = planes
+        .into_iter()
+        .map(|plane| {
+            let values = plane.into_iter().map(|value| value.unwrap_or(absent));
+            band(values.collect(), nodata)
+        })
+        .collect();
+    Ok(MaskedSamples { bands, valid })
 }
 
 fn read_stored_bands<R: RangeRead, T: Sample>(
@@ -4001,6 +4097,34 @@ mod tests {
                                 "{what} band {band} {col},{row}: {} for {want}",
                                 values[index]
                             );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn masked_reads_give_the_mask_as_validity_beside_every_format() {
+        let opaque = |col: u32, row: u32| !(col + row).is_multiple_of(3);
+        for format in SampleFormat::ALL {
+            let what = format.name();
+            let tiff = build_masked_cog(&[masked_cog_level((96, 64), 2, 1, format, opaque)]);
+            let reader = CogReader::open(tiff.as_slice()).unwrap();
+            assert!(reader.levels()[0].masked(), "{what}");
+            // the window runs four pixels past the right edge of the level
+            let read = reader.read_window_masked(0, 0, 0, 100, 64).unwrap();
+            assert_eq!(read.bands.len(), 2, "{what}");
+            for (band, got) in read.bands.iter().enumerate() {
+                let values = got.widened();
+                for row in 0..64u32 {
+                    for col in 0..100u32 {
+                        let index = (row * 100 + col) as usize;
+                        let valid = col < 96 && opaque(col, row);
+                        assert_eq!(read.valid[index], valid, "{what} ({col}, {row})");
+                        if valid {
+                            let want = f64::from(masked_cog_value(col, row, band as u32));
+                            assert!(same_value(values[index], want), "{what} band {band}");
                         }
                     }
                 }

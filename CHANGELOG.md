@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-11
+
+### Added
+
+- 2026-12-11: `CogLevel::masked()` reports whether a level has an internal transparency mask, and `CogReader::read_window_masked` returns a window's samples with the mask's validity per pixel as `MaskedSamples { bands, valid }`, so integer samples under a mask with no nodata keep every value.
+
 ## [0.2.0] - 2026-12-10
 
 ### Changed

@@ -214,6 +214,20 @@ fn test_typed_read_of_a_gdal_byte_file_with_a_mask_and_no_nodata_is_an_error() {
 }
 
 #[test]
+fn test_masked_read_of_a_gdal_byte_file_gives_the_mask_gdal_reads() {
+    let reader = CogReader::open(GDAL_LZW_BYTE_MASKED).unwrap();
+    let read = reader.read_window_masked(0, 0, 0, 48, 40).unwrap();
+    let TypedSamples::U8 { values, nodata } = &read.bands[0] else {
+        panic!("a byte file reads as a U8 band");
+    };
+    assert_eq!(*nodata, None);
+    assert_eq!(read.valid.iter().filter(|valid| !**valid).count(), 210);
+    assert!(!read.valid[0]);
+    assert_eq!((read.valid[5 * 48 + 17], values[5 * 48 + 17]), (true, 60));
+    assert_eq!((read.valid[35 * 48 + 30], values[35 * 48 + 30]), (true, 30));
+}
+
+#[test]
 fn test_cog_levels_read_the_palette_gdal_wrote() {
     // gdal writes each 8 bit colour table component times 257, on overviews too
     let reader = CogReader::open(GDAL_LZW_BYTE_MASKED).unwrap();
