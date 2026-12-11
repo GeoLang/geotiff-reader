@@ -89,6 +89,8 @@ pub struct CogLevel {
     band_interleaved: bool,
     south_up: bool,
     jpeg: Option<JpegBlocks>,
+    fax: Option<hayro_ccitt::DecodeSettings>,
+    lerc: Option<LercBlocks>,
     byte_order: ByteOrder,
 }
 
@@ -97,6 +99,13 @@ struct JpegBlocks {
     // tiff JPEGTables without its EOI marker, the jpeg tables missing from every gdal block
     tables: Vec<u8>,
     encoded_colour: JpegColour,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum LercBlocks {
+    Bare,
+    Deflate,
+    Zstd,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -538,6 +547,189 @@ fn checked_length(raw: Vec<u8>, expected: usize) -> Result<Vec<u8>, Error> {
     Ok(raw)
 }
 
+fn fax_settings(
+    ifd: &Ifd,
+    compression: u64,
+    columns: usize,
+    (bits, samples): (u32, u64),
+) -> Result<hayro_ccitt::DecodeSettings, Error> {
+    use hayro_ccitt::EncodingMode;
+    if (bits, samples) != (1, 1) {
+        return Err(Error::Unsupported(format!(
+            "ccitt compression with {samples} samples of {bits} bits, and ccitt codes one sample \
+             of one bit"
+        )));
+    }
+    // tiff FillOrder 2 stores the leftmost pixel in the least significant bit
+    let fill_order = ifd.integer(266, 1)?;
+    // tiff T4Options bit 0 marks 2d coding, bit 1 uncompressed mode and bit 2 fill bits before each end of line
+    let t4_options = ifd.integer(292, 0)?;
+    // tiff T6Options bit 1 marks uncompressed mode
+    let t6_options = ifd.integer(293, 0)?;
+    let uncompressed_mode = match compression {
+        3 => t4_options & 2 != 0,
+        4 => t6_options & 2 != 0,
+        _ => false,
+    };
+    if fill_order != 1 || uncompressed_mode {
+        return Err(Error::Unsupported(format!(
+            "ccitt compression {compression} with FillOrder {fill_order}, T4Options {t4_options} \
+             and T6Options {t6_options}, and CogReader reads FillOrder 1 without uncompressed mode"
+        )));
+    }
+    let (encoding, end_of_line, rows_are_byte_aligned) = match compression {
+        // tiff compression 2 codes each row in one dimension from a byte boundary, with no end of line codes
+        2 => (EncodingMode::Group3_1D, false, true),
+        3 if t4_options & 1 != 0 => (EncodingMode::Group3_2D, true, t4_options & 4 != 0),
+        3 => (EncodingMode::Group3_1D, true, t4_options & 4 != 0),
+        _ => (EncodingMode::Group4, false, false),
+    };
+    let columns = u32::try_from(columns)
+        .map_err(|_| Error::Format(format!("ccitt block is {columns} pixels wide")))?;
+    Ok(hayro_ccitt::DecodeSettings {
+        columns,
+        rows: 0,
+        end_of_block: true,
+        end_of_line,
+        rows_are_byte_aligned,
+        encoding,
+        strict: true,
+        cancel: None,
+    })
+}
+
+struct PackedRows {
+    columns: usize,
+    packed: Vec<u8>,
+}
+
+impl hayro_ccitt::Decoder for PackedRows {
+    fn push_row(&mut self, changes: &[u32]) {
+        let row_start = self.packed.len();
+        self.packed.resize(row_start + self.columns.div_ceil(8), 0);
+        // libtiff fills black runs with one bits whatever the PhotometricInterpretation, and rows start white
+        for run in changes.chunks(2) {
+            let start = (run[0] as usize).min(self.columns);
+            let end = run
+                .get(1)
+                .map_or(self.columns, |&end| (end as usize).min(self.columns));
+            for column in start..end {
+                self.packed[row_start + column / 8] |= 0x80 >> (column % 8);
+            }
+        }
+    }
+}
+
+fn fax_rows(
+    settings: &hayro_ccitt::DecodeSettings,
+    block: &[u8],
+    rows: usize,
+) -> Result<Vec<u8>, Error> {
+    let settings = hayro_ccitt::DecodeSettings {
+        rows: u32::try_from(rows)
+            .map_err(|_| Error::Format(format!("ccitt block has {rows} rows")))?,
+        ..settings.clone()
+    };
+    let mut packed = PackedRows {
+        columns: settings.columns as usize,
+        packed: Vec::new(),
+    };
+    hayro_ccitt::decode(block, &mut packed, &settings)
+        .map_err(|error| Error::Format(format!("ccitt block: {error}")))?;
+    Ok(packed.packed)
+}
+
+fn lerc_blocks(parameters: &[u64]) -> Result<LercBlocks, Error> {
+    // tiff LercParameters holds the lerc version, then the compression around each blob, none without the tag
+    match parameters.get(1).copied().unwrap_or(0) {
+        0 => Ok(LercBlocks::Bare),
+        1 => Ok(LercBlocks::Deflate),
+        2 => Ok(LercBlocks::Zstd),
+        other => Err(Error::Format(format!(
+            "LercParameters names compression {other} around each blob, and libtiff defines 0 to 2"
+        ))),
+    }
+}
+
+fn lerc_samples(
+    l: &CogLevel,
+    lerc: LercBlocks,
+    block: Vec<u8>,
+    rows: usize,
+) -> Result<Vec<u8>, Error> {
+    use std::io::Read;
+    let size = (l.tile_width, rows, l.block_samples());
+    // lerc blobs stay under twice their samples, and deflate streams of a few kilobytes inflate to gigabytes
+    let blob_limit = 2 * l.block_row_bytes() as u64 * rows as u64 + 4096;
+    let blob = match lerc {
+        LercBlocks::Bare => block,
+        LercBlocks::Deflate => {
+            let mut blob = Vec::new();
+            flate2::read::ZlibDecoder::new(block.as_slice())
+                .take(blob_limit)
+                .read_to_end(&mut blob)?;
+            blob
+        }
+        LercBlocks::Zstd => {
+            let mut blob = Vec::new();
+            ruzstd::decoding::StreamingDecoder::new(block.as_slice())
+                .map_err(|error| Error::Format(format!("zstd around lerc blob: {error}")))?
+                .take(blob_limit)
+                .read_to_end(&mut blob)?;
+            blob
+        }
+    };
+    match l.sample_format() {
+        SampleFormat::U8 => lerc_values(&blob, size, None, u8::to_le_bytes),
+        SampleFormat::I8 => lerc_values(&blob, size, None, i8::to_le_bytes),
+        SampleFormat::U16 => lerc_values(&blob, size, None, u16::to_le_bytes),
+        SampleFormat::I16 => lerc_values(&blob, size, None, i16::to_le_bytes),
+        SampleFormat::U32 => lerc_values(&blob, size, None, u32::to_le_bytes),
+        SampleFormat::I32 => lerc_values(&blob, size, None, i32::to_le_bytes),
+        // libtiff LERCDecode sets the pixels a float blob's mask marks invalid to NaN
+        SampleFormat::F32 => lerc_values(&blob, size, Some(f32::NAN), f32::to_le_bytes),
+        SampleFormat::F64 => lerc_values(&blob, size, Some(f64::NAN), f64::to_le_bytes),
+    }
+}
+
+fn lerc_values<T: lerc::Sample, const BYTES: usize>(
+    blob: &[u8],
+    (columns, rows, depth): (usize, usize, usize),
+    invalid: Option<T>,
+    le_bytes: fn(T) -> [u8; BYTES],
+) -> Result<Vec<u8>, Error> {
+    let failed = |error: lerc::LercError| Error::Format(format!("lerc blob: {error}"));
+    let mut values = vec![T::default(); columns * rows * depth];
+    let decoded = match invalid {
+        Some(fill) => lerc::decode_into_with_nodata(blob, &mut values, fill).map_err(failed)?,
+        None => lerc::decode_into(blob, &mut values).map_err(failed)?,
+    };
+    let shape = (
+        decoded.width as usize,
+        decoded.height as usize,
+        decoded.depth as usize,
+    );
+    if shape != (columns, rows, depth) || decoded.bands != 1 {
+        return Err(Error::Format(format!(
+            "lerc blob holds {} bands of {}x{} pixels of depth {}, and its block is {columns}x{rows} \
+             pixels of {depth} samples",
+            decoded.bands, shape.0, shape.1, shape.2
+        )));
+    }
+    if invalid.is_none()
+        && !decoded
+            .valid_masks
+            .iter()
+            .all(|mask| mask.count_valid() == mask.num_pixels())
+    {
+        return Err(Error::Unsupported(
+            "lerc blob of integer samples marks pixels invalid, and libtiff leaves no value for them"
+                .into(),
+        ));
+    }
+    Ok(values.into_iter().flat_map(le_bytes).collect())
+}
+
 fn jpeg_pixels(jpeg: &JpegBlocks, block: Vec<u8>) -> Result<Vec<u8>, Error> {
     if jpeg.tables.is_empty() {
         return decoded_jpeg(block, jpeg.encoded_colour);
@@ -648,7 +840,9 @@ fn webp_pixels(block: Vec<u8>, samples: usize) -> Result<Vec<u8>, Error> {
         return Ok(pixels);
     }
     Ok(pixels
-        .chunks_exact(3)
+        .as_chunks::<3>()
+        .0
+        .iter()
         .flat_map(|rgb| [rgb[0], rgb[1], rgb[2], u8::MAX])
         .collect())
 }
@@ -810,6 +1004,27 @@ impl<R: RangeRead> CogReader<R> {
             "the tiff {reason}, and a pixel grid needs a ModelPixelScale with a ModelTiepoint, or \
              a ModelTransformation without rotation"
         )))
+    }
+
+    pub fn with_geotransform(mut self, geotransform: [f64; 6]) -> Self {
+        let (full_width, full_height) = (self.levels[0].width, self.levels[0].height);
+        let georeferencing = geotransform_georeferencing(geotransform, full_height, &self.geo_keys);
+        let (pixel_width, pixel_height) = full_resolution_pixel_size(&georeferencing);
+        // gdal geotransform element 5 is the row step, positive when rows run south
+        let south_up = matches!(georeferencing, Georeferencing::Grid(_)) && geotransform[5] > 0.0;
+        for (index, level) in self.levels.iter_mut().enumerate() {
+            (level.pixel_width, level.pixel_height) = match index {
+                0 => (pixel_width, pixel_height),
+                // gdal sizes overview pixels by the ratio of the level sizes
+                _ => (
+                    pixel_width * full_width as f64 / level.width as f64,
+                    pixel_height * full_height as f64 / level.height as f64,
+                ),
+            };
+            level.south_up = south_up;
+        }
+        self.georeferencing = georeferencing;
+        self
     }
 
     pub fn georeferencing(&self) -> &Georeferencing {
@@ -1228,11 +1443,17 @@ fn read_stored_planes<R: RangeRead, T: Copy>(
 fn unpacked_tile(l: &CogLevel, bytes: Vec<u8>, rows: usize) -> Result<Vec<u8>, Error> {
     let samples = l.block_samples();
     let expected = l.block_row_bytes() * rows;
-    let mut raw = match (&l.jpeg, l.compression) {
+    if let Some(lerc) = l.lerc {
+        return checked_length(lerc_samples(l, lerc, bytes, rows)?, expected);
+    }
+    let mut raw = match (&l.jpeg, &l.fax) {
         (Some(jpeg), _) => checked_length(jpeg_pixels(jpeg, bytes)?, expected)?,
+        (None, Some(fax)) => checked_length(fax_rows(fax, &bytes, rows)?, expected)?,
         // libtiff COMPRESSION_WEBP
-        (None, 50001) => checked_length(webp_pixels(bytes, samples)?, expected)?,
-        (None, compression) => decompressed_tile(compression, bytes, expected)?,
+        (None, None) if l.compression == 50001 => {
+            checked_length(webp_pixels(bytes, samples)?, expected)?
+        }
+        (None, None) => decompressed_tile(l.compression, bytes, expected)?,
     };
     if !l.bits.is_multiple_of(8) {
         return Ok(unpacked_bits(
@@ -1255,7 +1476,9 @@ fn unpacked_tile(l: &CogLevel, bytes: Vec<u8>, rows: usize) -> Result<Vec<u8>, E
     }
     if (l.format, l.bits) == (3, 16) {
         return Ok(raw
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .flat_map(|half| f32_of_half(u16::from_le_bytes([half[0], half[1]])).to_le_bytes())
             .collect());
     }
@@ -1535,6 +1758,14 @@ struct FullResolution {
 
 const RPC_COEFFICIENT_TAG: u16 = 50844;
 
+fn full_resolution_pixel_size(georeferencing: &Georeferencing) -> (f64, f64) {
+    match georeferencing {
+        Georeferencing::Grid(meta) => (meta.pixel_width, meta.pixel_height),
+        // gdal gives a file without a geotransform pixels of one unit
+        _ => (1.0, 1.0),
+    }
+}
+
 fn parse_full_resolution_ifd<R: RangeRead>(source: &R, ifd: &Ifd) -> Result<FullResolution, Error> {
     let geo_keys = read_geo_keys(source, ifd)?;
     let height = ifd.integer(257, 0)? as usize;
@@ -1565,23 +1796,13 @@ fn parse_full_resolution_ifd<R: RangeRead>(source: &R, ifd: &Ifd) -> Result<Full
             (georeferencing, south_up)
         }
         (_, Some(_), None) => (
-            Georeferencing::Tiepoints(
-                tiepoints
-                    .chunks_exact(6)
-                    .map(|tiepoint| tiepoint.try_into().expect("chunks of six"))
-                    .collect(),
-            ),
+            Georeferencing::Tiepoints(tiepoints.as_chunks::<6>().0.to_vec()),
             false,
         ),
         _ if ifd.entry(RPC_COEFFICIENT_TAG).is_some() => (Georeferencing::Rpc, false),
         _ => (Georeferencing::Missing, false),
     };
-    let pixel_size = match &georeferencing {
-        Georeferencing::Grid(meta) => (meta.pixel_width, meta.pixel_height),
-        // gdal gives a file without a geotransform pixels of one unit
-        _ => (1.0, 1.0),
-    };
-    let mut level = parse_layout(source, ifd, pixel_size)?;
+    let mut level = parse_layout(source, ifd, full_resolution_pixel_size(&georeferencing))?;
     level.south_up = south_up;
     Ok(FullResolution {
         level,
@@ -1605,6 +1826,14 @@ fn transformation_georeferencing(
         geotransform[0] -= (geotransform[1] + geotransform[2]) / 2.0;
         geotransform[3] -= (geotransform[4] + geotransform[5]) / 2.0;
     }
+    geotransform_georeferencing(geotransform, height, geo_keys)
+}
+
+fn geotransform_georeferencing(
+    geotransform: [f64; 6],
+    height: usize,
+    geo_keys: &GeoKeyDirectory,
+) -> Georeferencing {
     let [
         origin_x,
         pixel_width,
@@ -1657,9 +1886,8 @@ fn parse_overview_ifd<R: RangeRead>(
 }
 
 // libtiff _TIFFBuiltinCODECS lists these codecs, and geotiff-reader decodes none of them
-const LIBTIFF_CODECS_GEOTIFF_READER_LACKS: [u64; 12] = [
-    2, 3, 4, 32766, 32771, 32809, 32909, 32946, 34661, 34676, 34677, 34887,
-];
+const LIBTIFF_CODECS_GEOTIFF_READER_LACKS: [u64; 8] =
+    [32766, 32771, 32809, 32909, 32946, 34661, 34676, 34677];
 
 fn parse_layout<R: RangeRead>(
     source: &R,
@@ -1720,10 +1948,14 @@ fn parse_layout<R: RangeRead>(
              and CogReader needs a tile or strip size above zero"
         )));
     }
-    if !matches!(compression, 1 | 5 | 7 | 8 | 32773 | 34925 | 50000 | 50001) {
+    if !matches!(
+        compression,
+        1..=5 | 7 | 8 | 32773 | 34887 | 34925 | 50000 | 50001
+    ) {
         let message = format!(
-            "compression {compression} not supported, only uncompressed (1), lzw (5), jpeg (7), \
-             deflate (8), packbits (32773), lzma (34925), zstd (50000) and webp (50001)"
+            "compression {compression} not supported, only uncompressed (1), ccitt (2, 3 and 4), \
+             lzw (5), jpeg (7), deflate (8), packbits (32773), lerc (34887), lzma (34925), \
+             zstd (50000) and webp (50001)"
         );
         // proj nextGrid refuses old-style jpeg (6) and codecs missing from libtiff _TIFFBuiltinCODECS
         return Err(
@@ -1773,9 +2005,26 @@ fn parse_layout<R: RangeRead>(
     } else {
         None
     };
-    if read_format(bits, format).is_none() {
+    let Some(sample_format) = read_format(bits, format) else {
         return Err(Error::Format(unread_layout(bits, format)));
-    }
+    };
+    let fax = match compression {
+        2..=4 => Some(fax_settings(ifd, compression, tile_w, (bits, samples))?),
+        _ => None,
+    };
+    let lerc = match compression {
+        34887 => {
+            // lerc codes whole 8 to 64 bit samples, and libtiff applies no predictor to it
+            if bits != sample_format.bytes() * 8 || predictor != 1 {
+                return Err(Error::Unsupported(format!(
+                    "lerc compression with {bits} bit samples of format {format} and predictor \
+                     {predictor}, and lerc codes 8 to 64 bit samples without a predictor"
+                )));
+            }
+            Some(lerc_blocks(&ifd.integers(source, 50674)?)?)
+        }
+        _ => None,
+    };
     // libtiff PredictorSetup takes horizontal differencing on 8, 16, 32 and 64 bit samples of any format
     let predictor_ok = match predictor {
         1 => true,
@@ -1871,6 +2120,8 @@ fn parse_layout<R: RangeRead>(
         band_interleaved,
         south_up: false,
         jpeg,
+        fax,
+        lerc,
         byte_order: ifd.byte_order,
     })
 }
@@ -1996,10 +2247,7 @@ fn read_directory<R: RangeRead>(source: &R, ifd: &Ifd) -> Result<GeoTiffDirector
             tiepoint_values.len()
         )));
     }
-    let model_tiepoints: Vec<[f64; 6]> = tiepoint_values
-        .chunks_exact(6)
-        .map(|tiepoint| tiepoint.try_into().expect("chunks of six"))
-        .collect();
+    let model_tiepoints = tiepoint_values.as_chunks::<6>().0.to_vec();
     let pixel_size = match (
         model_pixel_scale,
         model_tiepoints.is_empty(),
@@ -2058,7 +2306,9 @@ fn doubles_tag<R: RangeRead>(source: &R, ifd: &Ifd, tag: u16) -> Result<Option<V
     }
     Ok(Some(
         ifd.bytes(source, entry)?
-            .chunks_exact(8)
+            .as_chunks::<8>()
+            .0
+            .iter()
             .map(|bytes| ifd.byte_order.double(bytes))
             .collect(),
     ))
@@ -4894,6 +5144,41 @@ mod tests {
     }
 
     #[test]
+    fn an_outside_geotransform_georeferences_every_level() {
+        let mut full = byte_image_entries((4, 4), 16, 1, 1, 1);
+        full.retain(|entry| !matches!(entry.0, 33550 | 33922));
+        let mut overview = byte_image_entries((2, 2), 16, 1, 1, 1);
+        overview.retain(|entry| !matches!(entry.0, 33550 | 33922 | 34735));
+        overview.push(longs(254, &[1]));
+        let tiff = assemble_tiff(&[
+            TestIfd {
+                entries: full,
+                blocks: vec![(0..=255).collect()],
+                striped: false,
+            },
+            TestIfd {
+                entries: overview,
+                blocks: vec![vec![0; 256]],
+                striped: false,
+            },
+        ]);
+        let reader = CogReader::open(tiff.as_slice()).unwrap();
+        assert!(matches!(reader.georeferencing(), Georeferencing::Missing));
+        let reader = reader.with_geotransform([10.0, 0.5, 0.0, 20.0, 0.0, 0.5]);
+        let meta = reader.meta().unwrap();
+        assert_eq!((meta.origin_x, meta.origin_y), (10.0, 22.0));
+        assert_eq!((meta.pixel_width, meta.pixel_height), (0.5, 0.5));
+        let sizes: Vec<_> = reader
+            .levels()
+            .iter()
+            .map(|level| (level.pixel_width, level.pixel_height))
+            .collect();
+        assert_eq!(sizes, [(0.5, 0.5), (1.0, 1.0)]);
+        // a positive row step stores the southernmost row first, so the last row reads first
+        assert_eq!(reader.read_window(0, 0, 0, 1, 1).unwrap(), vec![48.0]);
+    }
+
+    #[test]
     fn packbits_runs_decode_as_the_tiff_6_specification_example() {
         // tiff 6.0 section 9 packs these 24 bytes into the 15 below
         let packed = [
@@ -5317,7 +5602,7 @@ mod tests {
                     (row, column, (0..layout.samples).collect())
                 }
             };
-            for (value_index, value) in bytes.chunks_exact(4).enumerate() {
+            for (value_index, value) in bytes.as_chunks::<4>().0.iter().enumerate() {
                 let pixel = value_index / block_bands.len();
                 let row = row0 + pixel / layout.tile_width;
                 let column = column0 + pixel % layout.tile_width;
@@ -5328,7 +5613,7 @@ mod tests {
                 let TypedSamples::F32(samples) = &bands[band] else {
                     panic!("the proj grid fixtures hold float32 samples");
                 };
-                let libtiff = f32::from_le_bytes(value.try_into().unwrap());
+                let libtiff = f32::from_le_bytes(*value);
                 let read = samples[row * width + column];
                 assert_eq!(
                     read.to_bits(),

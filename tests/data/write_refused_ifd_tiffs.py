@@ -95,9 +95,9 @@ THIRD_GRID = (float32_grid(2, 2, gdal_metadata=gdal_metadata("third")), FIRST_GR
 FILES = {
     "grid_then_ungeoreferenced_overview.tif": tiff([FIRST_GRID, UNGEOREFERENCED_OVERVIEW]),
     "grid_then_ungeoreferenced_overview_then_grid.tif": tiff([FIRST_GRID, UNGEOREFERENCED_OVERVIEW, THIRD_GRID]),
-    # tiff compression 34887 is lerc, and the samples stay unread
-    "grid_then_lerc_grid.tif": tiff(
-        [FIRST_GRID, (float32_grid(2, 2, compression=34887, gdal_metadata=gdal_metadata("second")), FIRST_GRID_SAMPLES)]
+    # tiff compression 32946 is the old deflate code libtiff still decodes, and the samples stay unread
+    "grid_then_old_deflate_grid.tif": tiff(
+        [FIRST_GRID, (float32_grid(2, 2, compression=32946, gdal_metadata=gdal_metadata("second")), FIRST_GRID_SAMPLES)]
     ),
     "grid_then_malformed_gdal_metadata.tif": tiff(
         [

@@ -4,6 +4,18 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-11
+
+### Added
+
+- 2026-12-11: CCITT blocks, TIFF compression 2 (modified Huffman), 3 (Group 3, 1D or 2D) and 4 (Group 4), as `gdal_translate -co NBITS=1 -co COMPRESS=CCITTRLE|CCITTFAX3|CCITTFAX4` writes them, through hayro-ccitt 0.6. FillOrder 2 and uncompressed mode are refused.
+- 2026-12-11: LERC blocks, TIFF compression 34887, bare or inside deflate or zstd as LercParameters names, as `COMPRESS=LERC`, `LERC_DEFLATE` and `LERC_ZSTD` write them, lossy too, through lerc-rs 0.8. Pixels a float blob's mask marks invalid read as NaN, as libtiff reads them, and an integer blob with invalid pixels is refused.
+- 2026-12-11: `CogReader::with_geotransform` georeferences a reader from a GDAL-order geotransform, such as the GeoTransform of a PAM `.aux.xml`, and sizes every level's pixels from it as GDAL does.
+
+### Changed
+
+- 2026-12-11: rust-version is 1.92, which hayro-ccitt needs.
+
 ## [0.2.1] - 2026-12-11
 
 ### Added

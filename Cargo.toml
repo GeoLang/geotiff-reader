@@ -1,12 +1,12 @@
 [package]
 name = "geolang-geotiff-reader"
 description = "TIFF, BigTIFF, GeoTIFF and Cloud Optimized GeoTIFF reader with windowed reads over byte ranges"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2024"
 license = "AGPL-3.0-or-later"
 repository = "https://github.com/GeoLang/geotiff-reader"
 authors = ["GeoLang <tiletopia@proton.me>"]
-rust-version = "1.87"
+rust-version = "1.92"
 
 [lib]
 # the geotiff-reader name on crates.io belongs to another project
@@ -20,6 +20,8 @@ ruzstd = "0.9"
 zune-jpeg = "0.5"
 image-webp = "0.2"
 lzma-rust2 = { version = "0.26", default-features = false, features = ["std", "xz"] }
+hayro-ccitt = "0.6"
+lerc-rs = "0.8"
 turbojpeg = { version = "1.5", optional = true, default-features = false, features = ["cmake"] }
 
 [features]

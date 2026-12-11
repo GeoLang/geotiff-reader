@@ -9,6 +9,7 @@ const GDAL_LZW_INT16_PREDICTOR_2: &[u8] =
 const GDAL_LZW_FLOAT32_PREDICTOR_3: &[u8] =
     include_bytes!("fixtures/copdem_float32_lzw_predictor3.tif");
 
+#[derive(Clone, Copy)]
 struct GdalLevel<'a> {
     width: usize,
     height: usize,
@@ -299,6 +300,20 @@ const GDAL_GCPS: &[u8] = include_bytes!("fixtures/worldcover_gcps.tif");
 // close, the last one 16 rows long where the image leaves it 8
 const GDAL_PADDED_LAST_STRIP: &[u8] = include_bytes!("fixtures/worldcover_padded_last_strip.tif");
 
+// gdal 3.13 wrote these from the crops above: the 1 bit tree cover with `-co NBITS=1 -co BLOCKYSIZE=16` and
+// `COMPRESS=CCITTRLE`, `CCITTFAX3` or `CCITTFAX4`, the float32 one with `COMPRESS=LERC` in 16 pixel tiles,
+// `LERC_ZSTD` with BLOCKYSIZE=16 and `LERC` with `MAX_Z_ERROR=0.5`, the packbits one with `LERC_DEFLATE`,
+// the int16 one with `LERC_ZSTD`, and python `Create` with `COMPRESS=LERC` the float32 one with 119 NaNs
+const GDAL_CCITT_RLE: &[u8] = include_bytes!("fixtures/worldcover_tree_cover_ccittrle.tif");
+const GDAL_CCITT_FAX3: &[u8] = include_bytes!("fixtures/worldcover_tree_cover_ccittfax3.tif");
+const GDAL_CCITT_FAX4: &[u8] = include_bytes!("fixtures/worldcover_tree_cover_ccittfax4.tif");
+const GDAL_LERC_TILED: &[u8] = include_bytes!("fixtures/copdem_float32_lerc_tiled.tif");
+const GDAL_LERC_ZSTD: &[u8] = include_bytes!("fixtures/copdem_float32_lerc_zstd.tif");
+const GDAL_LERC_LOSSY: &[u8] = include_bytes!("fixtures/copdem_float32_lerc_lossy.tif");
+const GDAL_LERC_NAN: &[u8] = include_bytes!("fixtures/copdem_float32_lerc_nan.tif");
+const GDAL_LERC_DEFLATE_BYTE: &[u8] = include_bytes!("fixtures/worldcover_lerc_deflate.tif");
+const GDAL_LERC_ZSTD_INT16: &[u8] = include_bytes!("fixtures/copdem_int16_lerc_zstd.tif");
+
 fn assert_base_level_reads_as_gdal_does(tiff: &[u8], format: SampleFormat, want: GdalLevel<'_>) {
     assert_eq!(
         CogReader::open(tiff).unwrap().levels()[0].sample_format(),
@@ -468,7 +483,14 @@ fn test_cog_reader_reads_a_south_up_file_north_up() {
         .unwrap()
         .read_window(0, 0, 0, 48, 40)
         .unwrap();
-    let flipped: Vec<f64> = stored.chunks_exact(48).rev().flatten().copied().collect();
+    let flipped: Vec<f64> = stored
+        .as_chunks::<48>()
+        .0
+        .iter()
+        .rev()
+        .flatten()
+        .copied()
+        .collect();
     assert_eq!(south_up.read_window(0, 0, 0, 48, 40).unwrap(), flipped);
     // a window reaching past the bottom edge reads the rows inside and leaves the rest absent
     let window = south_up.read_window(0, 3, 36, 5, 8).unwrap();
@@ -548,4 +570,92 @@ fn test_cog_reader_names_the_gdal_types_it_does_not_read() {
         .unwrap()
         .to_string();
     assert!(err.contains("CFloat32"), "{err}");
+}
+
+#[test]
+fn test_cog_reader_reads_gdal_ccitt_strips() {
+    for tiff in [GDAL_CCITT_RLE, GDAL_CCITT_FAX3, GDAL_CCITT_FAX4] {
+        assert_base_level_reads_as_gdal_does(
+            tiff,
+            SampleFormat::U8,
+            GdalLevel {
+                width: 48,
+                height: 40,
+                masked: 0,
+                sum: 643.0,
+                pixels: &[(0, 0, 1.0), (17, 5, 1.0), (30, 35, 0.0), (47, 39, 0.0)],
+            },
+        );
+    }
+}
+
+#[test]
+fn test_cog_reader_reads_gdal_lerc_bare_and_wrapped() {
+    let copdem = GdalLevel {
+        width: 48,
+        height: 40,
+        masked: 0,
+        sum: 3116586.0842285156,
+        pixels: &[
+            (0, 0, 1451.9425048828125),
+            (17, 5, 1408.643310546875),
+            (30, 35, 1933.003173828125),
+            (47, 39, 2027.1412353515625),
+        ],
+    };
+    for tiff in [GDAL_LERC_TILED, GDAL_LERC_ZSTD] {
+        assert_base_level_reads_as_gdal_does(tiff, SampleFormat::F32, copdem);
+    }
+    assert_base_level_reads_as_gdal_does(
+        GDAL_LERC_LOSSY,
+        SampleFormat::F32,
+        GdalLevel {
+            sum: 3116580.518432617,
+            pixels: &[
+                (0, 0, 1451.970458984375),
+                (17, 5, 1408.4781494140625),
+                (30, 35, 1932.6956787109375),
+                (47, 39, 2027.2713623046875),
+            ],
+            ..copdem
+        },
+    );
+    assert_base_level_reads_as_gdal_does(
+        GDAL_LERC_NAN,
+        SampleFormat::F32,
+        GdalLevel {
+            masked: 119,
+            sum: 2944241.353515625,
+            pixels: &[
+                (0, 0, 1451.9425048828125),
+                (17, 5, f64::NAN),
+                (30, 35, 1933.003173828125),
+                (47, 39, 2027.1412353515625),
+            ],
+            ..copdem
+        },
+    );
+    assert_base_level_reads_as_gdal_does(
+        GDAL_LERC_DEFLATE_BYTE,
+        SampleFormat::U8,
+        GdalLevel {
+            sum: 107170.0,
+            pixels: &[(0, 0, 60.0), (17, 5, 60.0), (30, 35, 30.0), (47, 39, 30.0)],
+            ..copdem
+        },
+    );
+    assert_base_level_reads_as_gdal_does(
+        GDAL_LERC_ZSTD_INT16,
+        SampleFormat::I16,
+        GdalLevel {
+            sum: 3998175.0,
+            pixels: &[
+                (0, 0, 2360.0),
+                (17, 5, 2234.0),
+                (30, 35, 1817.0),
+                (47, 39, 1702.0),
+            ],
+            ..copdem
+        },
+    );
 }

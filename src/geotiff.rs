@@ -131,7 +131,9 @@ impl GeoKeyDirectory {
             return Ok(Self::default());
         }
         let shorts: Vec<u16> = directory
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|pair| byte_order.unsigned(pair) as u16)
             .collect();
         let key_count = *shorts.get(3).ok_or_else(|| {
@@ -144,7 +146,7 @@ impl GeoKeyDirectory {
             ))
         })?;
         let keys = entries
-            .chunks_exact(4)
+            .as_chunks::<4>().0.iter()
             .map(|entry| {
                 let (id, location, count, offset) = (entry[0], entry[1], entry[2], entry[3]);
                 let outside = |tag: &str| {
@@ -160,7 +162,7 @@ impl GeoKeyDirectory {
                             .get(start..start + usize::from(count) * 8)
                             .ok_or_else(|| outside("GeoDoubleParams"))?;
                         GeoKeyValue::Doubles(
-                            bytes.chunks_exact(8).map(|b| byte_order.double(b)).collect(),
+                            bytes.as_chunks::<8>().0.iter().map(|b| byte_order.double(b)).collect(),
                         )
                     }
                     GEO_ASCII_PARAMS_TAG => {
