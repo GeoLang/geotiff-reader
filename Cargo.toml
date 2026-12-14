@@ -15,7 +15,7 @@ name = "geotiff_reader"
 [dependencies]
 thiserror = "2"
 flate2 = "1"
-weezl = "0.1"
+weezl = "0.2"
 ruzstd = "0.9"
 zune-jpeg = "0.5"
 image-webp = "0.2"
