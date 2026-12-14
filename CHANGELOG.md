@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.2.4] - 2026-12-13
+
+### Added
+
+- 2026-12-13: `CogReader::rpc_coefficients` returns the GeoTIFF RPCCoefficientTag (50844) as `RpcCoefficients`, in the field order GDAL reads it, whether or not the tiff also has a geotransform. A tag without 92 values is refused there, where GDAL ignores it.
+
 ## [0.2.3] - 2026-12-11
 
 ### Added

@@ -4,7 +4,7 @@ mod geotiff;
 
 pub use cog::{
     CogLevel, CogReader, DirectoriesBeforeRefusal, GdalMetadataItem, GeoTiffDirectories,
-    GeoTiffDirectory, Georeferencing, MaskedSamples, RangeRead, TypedSamples,
+    GeoTiffDirectory, Georeferencing, MaskedSamples, RangeRead, RpcCoefficients, TypedSamples,
 };
 pub use error::Error;
 pub use geotiff::{

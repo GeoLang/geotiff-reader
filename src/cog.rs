@@ -231,6 +231,7 @@ pub struct CogReader<R: RangeRead> {
     levels: Vec<CogLevel>,
     georeferencing: Georeferencing,
     geo_keys: GeoKeyDirectory,
+    rpc_coefficient_values: Option<Vec<f64>>,
 }
 
 struct IfdEntry {
@@ -987,6 +988,7 @@ impl<R: RangeRead> CogReader<R> {
             levels,
             georeferencing: full.georeferencing,
             geo_keys: full.geo_keys,
+            rpc_coefficient_values: full.rpc_coefficient_values,
         })
     }
 
@@ -1109,6 +1111,40 @@ impl<R: RangeRead> CogReader<R> {
 
     pub fn georeferencing(&self) -> &Georeferencing {
         &self.georeferencing
+    }
+
+    pub fn rpc_coefficients(&self) -> Result<Option<RpcCoefficients>, Error> {
+        let Some(values) = &self.rpc_coefficient_values else {
+            return Ok(None);
+        };
+        let values: &[f64; 92] = values.as_slice().try_into().map_err(|_| {
+            Error::Unsupported(format!(
+                "RPCCoefficientTag holds {} values, and geotiff defines 92",
+                values.len()
+            ))
+        })?;
+        let twenty = |first: usize| -> [f64; 20] {
+            values[first..first + 20].try_into().expect("twenty values")
+        };
+        // gdal's TIFFRPCTagToRPCMetadata reads the tag in this order
+        Ok(Some(RpcCoefficients {
+            error_bias: values[0],
+            error_random: values[1],
+            line_offset: values[2],
+            sample_offset: values[3],
+            latitude_offset: values[4],
+            longitude_offset: values[5],
+            height_offset: values[6],
+            line_scale: values[7],
+            sample_scale: values[8],
+            latitude_scale: values[9],
+            longitude_scale: values[10],
+            height_scale: values[11],
+            line_numerator: twenty(12),
+            line_denominator: twenty(32),
+            sample_numerator: twenty(52),
+            sample_denominator: twenty(72),
+        }))
     }
 
     pub fn geo_keys(&self) -> &GeoKeyDirectory {
@@ -1863,10 +1899,31 @@ pub enum Georeferencing {
     Missing,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct RpcCoefficients {
+    pub error_bias: f64,
+    pub error_random: f64,
+    pub line_offset: f64,
+    pub sample_offset: f64,
+    pub latitude_offset: f64,
+    pub longitude_offset: f64,
+    pub height_offset: f64,
+    pub line_scale: f64,
+    pub sample_scale: f64,
+    pub latitude_scale: f64,
+    pub longitude_scale: f64,
+    pub height_scale: f64,
+    pub line_numerator: [f64; 20],
+    pub line_denominator: [f64; 20],
+    pub sample_numerator: [f64; 20],
+    pub sample_denominator: [f64; 20],
+}
+
 struct FullResolution {
     level: CogLevel,
     georeferencing: Georeferencing,
     geo_keys: GeoKeyDirectory,
+    rpc_coefficient_values: Option<Vec<f64>>,
 }
 
 const RPC_COEFFICIENT_TAG: u16 = 50844;
@@ -1921,6 +1978,7 @@ fn parse_full_resolution_ifd<R: RangeRead>(source: &R, ifd: &Ifd) -> Result<Full
         level,
         georeferencing,
         geo_keys,
+        rpc_coefficient_values: doubles_tag(source, ifd, RPC_COEFFICIENT_TAG)?,
     })
 }
 
@@ -5248,8 +5306,8 @@ mod tests {
     fn an_ifd_with_rpcs_and_no_geotransform_opens_without_a_pixel_grid() {
         let mut entries = byte_image_entries((2, 2), 16, 1, 1, 1);
         entries.retain(|entry| !matches!(entry.0, 33550 | 33922));
-        // geotiff RPCCoefficientTag holds 92 doubles
-        entries.push(doubles(RPC_COEFFICIENT_TAG, &[0.0; 92]));
+        let values: Vec<f64> = (0..92).map(f64::from).collect();
+        entries.push(doubles(RPC_COEFFICIENT_TAG, &values));
         let tiff = assemble_tiff(&[TestIfd {
             entries,
             blocks: vec![vec![7; 256]],
@@ -5261,6 +5319,29 @@ mod tests {
         let err = reader.meta().unwrap_err().to_string();
         assert!(err.contains("RPCs"), "{err}");
         assert_eq!(reader.read_window(0, 0, 0, 2, 2).unwrap(), vec![7.0; 4]);
+        let rpc = reader.rpc_coefficients().unwrap().unwrap();
+        assert_eq!(
+            (rpc.line_offset, rpc.longitude_offset, rpc.height_scale),
+            (2.0, 5.0, 11.0)
+        );
+        assert_eq!(rpc.line_numerator[0], 12.0);
+        assert_eq!(rpc.line_denominator[0], 32.0);
+        assert_eq!(rpc.sample_numerator[0], 52.0);
+        assert_eq!(rpc.sample_denominator[19], 91.0);
+    }
+
+    #[test]
+    fn rpc_coefficients_refuse_a_tag_without_92_values() {
+        let mut entries = byte_image_entries((2, 2), 16, 1, 1, 1);
+        entries.push(doubles(RPC_COEFFICIENT_TAG, &[0.0; 90]));
+        let tiff = assemble_tiff(&[TestIfd {
+            entries,
+            blocks: vec![vec![7; 256]],
+            striped: false,
+        }]);
+        let reader = CogReader::open(tiff.as_slice()).unwrap();
+        let err = reader.rpc_coefficients().unwrap_err().to_string();
+        assert!(err.contains("holds 90 values"), "{err}");
     }
 
     #[test]
