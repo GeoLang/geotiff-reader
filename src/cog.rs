@@ -1,7 +1,7 @@
 use crate::Error;
 use crate::geotiff::{
-    ByteOrder, GT_RASTER_TYPE_KEY, GeoKeyDirectory, GeoTiffMetadata, RASTER_PIXEL_IS_POINT, Sample,
-    SampleFormat, check_nodata, geo_metadata, pixel_is_area_keys,
+    ByteOrder, Complex, F64Sample, GT_RASTER_TYPE_KEY, GeoKeyDirectory, GeoTiffMetadata, Nodata,
+    RASTER_PIXEL_IS_POINT, Sample, SampleFormat, geo_metadata, pixel_is_area_keys, sample_nodata,
 };
 use std::io;
 
@@ -82,7 +82,7 @@ pub struct CogLevel {
     predictor: u16,
     bits: u32,
     format: u32,
-    nodata: Option<f64>,
+    nodata: Option<Nodata>,
     palette: Option<Vec<[u16; 3]>>,
     mask: Option<LevelMask>,
     file: usize,
@@ -163,7 +163,7 @@ impl CogLevel {
         self.predictor
     }
 
-    pub fn nodata(&self) -> Option<f64> {
+    pub fn nodata(&self) -> Option<Nodata> {
         self.nodata
     }
 
@@ -203,8 +203,6 @@ fn read_format(bits: u32, format: u32) -> Option<SampleFormat> {
 fn unread_layout(bits: u32, format: u32) -> String {
     // tiff SampleFormat 5 and 6 are complex integer and complex float, two parts per sample
     let name = match (format, bits) {
-        (1, 64) => "UInt64".to_string(),
-        (2, 64) => "Int64".to_string(),
         (5, _) => format!("CInt{}", bits / 2),
         (6, _) => format!("CFloat{}", bits / 2),
         _ => format!("{bits} bit samples of SampleFormat {format}"),
@@ -701,6 +699,15 @@ fn lerc_samples(
         // libtiff LERCDecode sets the pixels a float blob's mask marks invalid to NaN
         SampleFormat::F32 => lerc_values(&blob, size, Some(f32::NAN), f32::to_le_bytes),
         SampleFormat::F64 => lerc_values(&blob, size, Some(f64::NAN), f64::to_le_bytes),
+        other @ (SampleFormat::I64
+        | SampleFormat::U64
+        | SampleFormat::CI16
+        | SampleFormat::CI32
+        | SampleFormat::CF32
+        | SampleFormat::CF64) => Err(Error::Unsupported(format!(
+            "lerc compression with {} samples, and lerc has no such type",
+            other.name()
+        ))),
     }
 }
 
@@ -1271,15 +1278,65 @@ pub enum TypedSamples {
     },
     F32(Vec<f32>),
     F64(Vec<f64>),
+    I64 {
+        values: Vec<i64>,
+        nodata: Option<i64>,
+    },
+    U64 {
+        values: Vec<u64>,
+        nodata: Option<u64>,
+    },
+    CI16 {
+        values: Vec<Complex<i16>>,
+        nodata: Option<f64>,
+    },
+    CI32 {
+        values: Vec<Complex<i32>>,
+        nodata: Option<f64>,
+    },
+    CF32 {
+        values: Vec<Complex<f32>>,
+        nodata: Option<f64>,
+    },
+    CF64 {
+        values: Vec<Complex<f64>>,
+        nodata: Option<f64>,
+    },
 }
 
-fn widened_values<T: Sample>(values: &[T]) -> Vec<f64> {
+fn no_f64_read(format: SampleFormat) -> Error {
+    Error::Unsupported(format!(
+        "{} samples do not fit an f64, read them typed",
+        format.name()
+    ))
+}
+
+fn widened_values<T: F64Sample>(values: &[T]) -> Vec<f64> {
     values.iter().map(|&value| value.to_f64()).collect()
 }
 
 impl TypedSamples {
-    pub fn widened(&self) -> Vec<f64> {
+    pub fn format(&self) -> SampleFormat {
         match self {
+            TypedSamples::U8 { .. } => SampleFormat::U8,
+            TypedSamples::I8 { .. } => SampleFormat::I8,
+            TypedSamples::U16 { .. } => SampleFormat::U16,
+            TypedSamples::I16 { .. } => SampleFormat::I16,
+            TypedSamples::U32 { .. } => SampleFormat::U32,
+            TypedSamples::I32 { .. } => SampleFormat::I32,
+            TypedSamples::F32(_) => SampleFormat::F32,
+            TypedSamples::F64(_) => SampleFormat::F64,
+            TypedSamples::I64 { .. } => SampleFormat::I64,
+            TypedSamples::U64 { .. } => SampleFormat::U64,
+            TypedSamples::CI16 { .. } => SampleFormat::CI16,
+            TypedSamples::CI32 { .. } => SampleFormat::CI32,
+            TypedSamples::CF32 { .. } => SampleFormat::CF32,
+            TypedSamples::CF64 { .. } => SampleFormat::CF64,
+        }
+    }
+
+    pub fn widened(&self) -> Result<Vec<f64>, Error> {
+        Ok(match self {
             TypedSamples::U8 { values, .. } => widened_values(values),
             TypedSamples::I8 { values, .. } => widened_values(values),
             TypedSamples::U16 { values, .. } => widened_values(values),
@@ -1288,7 +1345,13 @@ impl TypedSamples {
             TypedSamples::I32 { values, .. } => widened_values(values),
             TypedSamples::F32(values) => widened_values(values),
             TypedSamples::F64(values) => values.clone(),
-        }
+            TypedSamples::I64 { .. }
+            | TypedSamples::U64 { .. }
+            | TypedSamples::CI16 { .. }
+            | TypedSamples::CI32 { .. }
+            | TypedSamples::CF32 { .. }
+            | TypedSamples::CF64 { .. } => return Err(no_f64_read(self.format())),
+        })
     }
 }
 
@@ -1297,6 +1360,9 @@ fn read_bands<R: RangeRead>(
     l: &CogLevel,
     window: PixelWindow,
 ) -> Result<Vec<Vec<f64>>, Error> {
+    if !l.sample_format().fits_f64() {
+        return Err(no_f64_read(l.sample_format()));
+    }
     let fill = PlaneFill {
         absent: f64::NAN,
         // gdal NullBlock fills image tiles with no bytes with nodata, or zero without one
@@ -1337,6 +1403,24 @@ fn read_typed<R: RangeRead>(
         SampleFormat::F64 => {
             read_stored_bands(files, l, window, |values, _| TypedSamples::F64(values))
         }
+        SampleFormat::I64 => read_stored_bands(files, l, window, |values, nodata| {
+            TypedSamples::I64 { values, nodata }
+        }),
+        SampleFormat::U64 => read_stored_bands(files, l, window, |values, nodata| {
+            TypedSamples::U64 { values, nodata }
+        }),
+        SampleFormat::CI16 => read_stored_bands(files, l, window, |values, nodata| {
+            TypedSamples::CI16 { values, nodata }
+        }),
+        SampleFormat::CI32 => read_stored_bands(files, l, window, |values, nodata| {
+            TypedSamples::CI32 { values, nodata }
+        }),
+        SampleFormat::CF32 => read_stored_bands(files, l, window, |values, nodata| {
+            TypedSamples::CF32 { values, nodata }
+        }),
+        SampleFormat::CF64 => read_stored_bands(files, l, window, |values, nodata| {
+            TypedSamples::CF64 { values, nodata }
+        }),
     }
 }
 
@@ -1380,6 +1464,24 @@ fn read_masked<R: RangeRead>(
         SampleFormat::F64 => {
             read_stored_masked(files, l, window, |values, _| TypedSamples::F64(values))
         }
+        SampleFormat::I64 => read_stored_masked(files, l, window, |values, nodata| {
+            TypedSamples::I64 { values, nodata }
+        }),
+        SampleFormat::U64 => read_stored_masked(files, l, window, |values, nodata| {
+            TypedSamples::U64 { values, nodata }
+        }),
+        SampleFormat::CI16 => read_stored_masked(files, l, window, |values, nodata| {
+            TypedSamples::CI16 { values, nodata }
+        }),
+        SampleFormat::CI32 => read_stored_masked(files, l, window, |values, nodata| {
+            TypedSamples::CI32 { values, nodata }
+        }),
+        SampleFormat::CF32 => read_stored_masked(files, l, window, |values, nodata| {
+            TypedSamples::CF32 { values, nodata }
+        }),
+        SampleFormat::CF64 => read_stored_masked(files, l, window, |values, nodata| {
+            TypedSamples::CF64 { values, nodata }
+        }),
     }
 }
 
@@ -1387,14 +1489,13 @@ fn read_stored_masked<R: RangeRead, T: Sample>(
     files: &[R],
     l: &CogLevel,
     window: PixelWindow,
-    band: impl Fn(Vec<T>, Option<T>) -> TypedSamples,
+    band: impl Fn(Vec<T>, Option<T::Nodata>) -> TypedSamples,
 ) -> Result<MaskedSamples, Error> {
-    check_nodata(T::FORMAT, l.nodata)?;
-    let nodata = l.nodata.map(T::from_f64);
+    let nodata = sample_nodata::<T>(l.nodata)?;
     let fill = PlaneFill {
         absent: None,
         // gdal NullBlock fills image tiles with no bytes with nodata, or zero without one
-        empty_tile: Some(nodata.unwrap_or(T::from_f64(0.0))),
+        empty_tile: Some(nodata.map_or(T::ZERO, T::of_nodata)),
     };
     let planes = read_planes(files, l, window, fill, |bytes, rows| {
         Ok(native_samples::<T>(&unpacked_tile(l, bytes, rows)?)
@@ -1403,8 +1504,7 @@ fn read_stored_masked<R: RangeRead, T: Sample>(
             .collect())
     })?;
     let valid = planes[0].iter().map(Option::is_some).collect();
-    // Sample::from_f64 sends NaN to 0 for integer types
-    let absent = nodata.unwrap_or(T::from_f64(f64::NAN));
+    let absent = nodata.map_or(T::ABSENT_WITHOUT_NODATA, T::of_nodata);
     let bands = planes
         .into_iter()
         .map(|plane| {
@@ -1419,24 +1519,21 @@ fn read_stored_bands<R: RangeRead, T: Sample>(
     files: &[R],
     l: &CogLevel,
     window: PixelWindow,
-    band: impl Fn(Vec<T>, Option<T>) -> TypedSamples,
+    band: impl Fn(Vec<T>, Option<T::Nodata>) -> TypedSamples,
 ) -> Result<Vec<TypedSamples>, Error> {
-    check_nodata(T::FORMAT, l.nodata)?;
-    let nodata = l.nodata.map(T::from_f64);
-    let integer = T::FORMAT.integer_range().is_some();
-    if integer && l.mask.is_some() && nodata.is_none() {
+    let nodata = sample_nodata::<T>(l.nodata)?;
+    if !T::FORMAT.is_float() && l.mask.is_some() && nodata.is_none() {
         return Err(Error::Format(format!(
-            "this {} level has a transparency mask and no GDAL_NODATA, so an integer read \
+            "this {} level has a transparency mask and no GDAL_NODATA, so a typed read \
              has no value to give masked pixels",
             T::FORMAT.name()
         )));
     }
-    // Sample::from_f64 sends NaN to 0 for integer types
-    let absent = nodata.unwrap_or(T::from_f64(f64::NAN));
+    let absent = nodata.map_or(T::ABSENT_WITHOUT_NODATA, T::of_nodata);
     let fill = PlaneFill {
         absent,
         // gdal NullBlock fills tiles with no bytes with nodata, or zero without one
-        empty_tile: nodata.unwrap_or(T::from_f64(0.0)),
+        empty_tile: nodata.map_or(T::ZERO, T::of_nodata),
     };
     let planes = read_planes(files, l, window, fill, |bytes, rows| {
         Ok(native_samples::<T>(&unpacked_tile(l, bytes, rows)?))
@@ -1619,7 +1716,12 @@ fn unpacked_tile(l: &CogLevel, bytes: Vec<u8>, rows: usize) -> Result<Vec<u8>, E
     let sample = (l.bits / 8) as usize;
     // libtiff swaps samples before horizontal accumulation, and fpAcc byte planes run most significant first in either byte order
     if l.predictor != 3 {
-        l.byte_order.swap_to_little_endian(&mut raw, sample);
+        // libtiff horAcc swaps a complex sample whole, and gdal swaps its two parts when there is no predictor
+        let swapped_bytes = match l.sample_format().is_complex() && l.predictor == 1 {
+            true => sample / 2,
+            false => sample,
+        };
+        l.byte_order.swap_to_little_endian(&mut raw, swapped_bytes);
     }
     match l.predictor {
         1 => {}
@@ -1674,8 +1776,8 @@ fn f32_of_half(half: u16) -> f32 {
 }
 
 fn decode_tile(l: &CogLevel, bytes: Vec<u8>, rows: usize) -> Result<Vec<f64>, Error> {
-    let mut values = widen(&unpacked_tile(l, bytes, rows)?, l.sample_format());
-    if let Some(nodata) = l.nodata {
+    let mut values = widen(&unpacked_tile(l, bytes, rows)?, l.sample_format())?;
+    if let Some(nodata) = l.nodata.and_then(Nodata::f64) {
         for value in values.iter_mut().filter(|value| **value == nodata) {
             *value = f64::NAN;
         }
@@ -1747,14 +1849,14 @@ fn native_samples<T: Sample>(raw: &[u8]) -> Vec<T> {
         .collect()
 }
 
-fn widened_samples<T: Sample>(raw: &[u8]) -> Vec<f64> {
+fn widened_samples<T: F64Sample>(raw: &[u8]) -> Vec<f64> {
     raw.chunks_exact(size_of::<T>())
         .map(|bytes| T::from_le_slice(bytes).to_f64())
         .collect()
 }
 
-fn widen(raw: &[u8], format: SampleFormat) -> Vec<f64> {
-    match format {
+fn widen(raw: &[u8], format: SampleFormat) -> Result<Vec<f64>, Error> {
+    Ok(match format {
         SampleFormat::U8 => widened_samples::<u8>(raw),
         SampleFormat::I8 => widened_samples::<i8>(raw),
         SampleFormat::U16 => widened_samples::<u16>(raw),
@@ -1763,7 +1865,13 @@ fn widen(raw: &[u8], format: SampleFormat) -> Vec<f64> {
         SampleFormat::I32 => widened_samples::<i32>(raw),
         SampleFormat::F32 => widened_samples::<f32>(raw),
         SampleFormat::F64 => widened_samples::<f64>(raw),
-    }
+        SampleFormat::I64
+        | SampleFormat::U64
+        | SampleFormat::CI16
+        | SampleFormat::CI32
+        | SampleFormat::CF32
+        | SampleFormat::CF64 => return Err(no_f64_read(format)),
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -2189,11 +2297,11 @@ fn parse_layout<R: RangeRead>(
     };
     let lerc = match compression {
         34887 => {
-            // lerc codes whole 8 to 64 bit samples, and libtiff applies no predictor to it
-            if bits != sample_format.bytes() * 8 || predictor != 1 {
+            // lerc codes whole 8 to 32 bit integers and floats, and libtiff applies no predictor to it
+            if bits != sample_format.bytes() * 8 || !sample_format.fits_f64() || predictor != 1 {
                 return Err(Error::Unsupported(format!(
                     "lerc compression with {bits} bit samples of format {format} and predictor \
-                     {predictor}, and lerc codes 8 to 64 bit samples without a predictor"
+                     {predictor}, and lerc codes 8 to 32 bit integers and floats without a predictor"
                 )));
             }
             Some(lerc_blocks(&ifd.integers(source, 50674)?)?)
@@ -2203,7 +2311,7 @@ fn parse_layout<R: RangeRead>(
     // libtiff PredictorSetup takes horizontal differencing on 8, 16, 32 and 64 bit samples of any format
     let predictor_ok = match predictor {
         1 => true,
-        2 => bits.is_multiple_of(8),
+        2 => matches!(bits, 8 | 16 | 32 | 64),
         3 => format == 3,
         _ => false,
     };
@@ -2221,14 +2329,7 @@ fn parse_layout<R: RangeRead>(
             .take_while(|&&b| b != 0)
             .map(|&b| b as char)
             .collect();
-        // gdal GTiffDataset narrows GDAL_NODATA to float on 32 bit float bands, as grids.cpp GTiffGrid does
-        text.trim().parse::<f64>().ok().map(|value| {
-            if format == 3 && bits <= 32 {
-                f64::from(value as f32)
-            } else {
-                value
-            }
-        })
+        Nodata::parse(sample_format, &text)
     } else {
         None
     };
@@ -2443,6 +2544,13 @@ fn read_directory<R: RangeRead>(source: &R, ifd: &Ifd) -> Result<GeoTiffDirector
         }
     };
     let layout = parse_layout(source, ifd, pixel_size)?;
+    // grids.cpp nextGrid refuses 64 bit integer and complex samples
+    if !layout.sample_format().fits_f64() {
+        return Err(Error::Format(format!(
+            "ifd has {} samples, and PROJ reads no grid of them",
+            layout.sample_format().name()
+        )));
+    }
     let block_bytes = layout.block_bytes();
     if block_bytes > MAX_BLOCK_BYTES {
         return Err(Error::Format(format!(
@@ -2901,7 +3009,7 @@ mod tests {
             let reader = CogReader::open(tiff.as_slice()).unwrap();
             assert_eq!(
                 reader.levels()[0].nodata(),
-                Some(nodata),
+                Some(Nodata::F64(nodata)),
                 "{bits} bit {text}"
             );
             let window = reader.read_window(0, 0, 0, 16, 16).unwrap();
@@ -2937,7 +3045,7 @@ mod tests {
                 (bits, &typed[0]),
                 (32, TypedSamples::F32(_)) | (64, TypedSamples::F64(_))
             ));
-            let stored = typed[0].widened();
+            let stored = typed[0].widened().unwrap();
             let blanked = reader.read_window(0, 0, 0, 16, 16).unwrap();
             for (index, &want) in values.iter().enumerate() {
                 let got = stored[index];
@@ -2952,14 +3060,16 @@ mod tests {
                     "{bits} bit sample {index} is {got}"
                 );
             }
-            let edge = reader.read_window_typed(0, 14, 15, 3, 1).unwrap()[0].widened();
+            let edge = reader.read_window_typed(0, 14, 15, 3, 1).unwrap()[0]
+                .widened()
+                .unwrap();
             assert_eq!(edge, vec![254.0, -32768.0, -32768.0], "{bits} bit edge");
 
             let sparse = build_test_tiff(16, 16, bits, 3, 8, 1, Some("-32768"), &[]);
             let reader = CogReader::open(NoEmptyRanges(sparse.as_slice())).unwrap();
             let typed = reader.read_window_typed(0, 0, 0, 16, 16).unwrap();
             assert_eq!(
-                typed[0].widened(),
+                typed[0].widened().unwrap(),
                 vec![-32768.0; 256],
                 "{bits} bit sparse tile"
             );
@@ -3244,7 +3354,7 @@ mod tests {
         let tiff = build_bigtiff_u16(width as u32, height as u32, side as u32, &tiles);
         let reader = CogReader::open(tiff.as_slice()).unwrap();
         assert_eq!(reader.meta().unwrap().geo_keys.epsg(), Some(4326));
-        assert_eq!(reader.levels()[0].nodata(), Some(9999.0));
+        assert_eq!(reader.levels()[0].nodata(), Some(Nodata::F64(9999.0)));
         let got = reader.read_window(0, 0, 0, width, height).unwrap();
         for (index, (&read, &stored)) in got.iter().zip(&values).enumerate() {
             if stored == 9999 {
@@ -3816,7 +3926,7 @@ mod tests {
                         let (col, row) = (tile_col * side + x, tile_row * side + y);
                         for sample in 0..samples {
                             let value = f64::from(masked_cog_value(col, row, sample));
-                            format.encode(value, &mut image_tile);
+                            format.encode(value, &mut image_tile).unwrap();
                         }
                         if !opaque(col, row) {
                             continue;
@@ -4077,20 +4187,23 @@ mod tests {
     fn integer_band<T: Sample>(
         count: usize,
         seed: u64,
-        nodata: Option<f64>,
-        band: impl Fn(Vec<T>, Option<T>) -> TypedSamples,
+        nodata: Option<Nodata>,
+        band: impl Fn(Vec<T>, Option<T::Nodata>) -> TypedSamples,
     ) -> TypedSamples {
-        let nodata = nodata.map(T::from_f64);
+        let nodata = sample_nodata::<T>(nodata).unwrap();
         let values = (0..count)
             .map(|index| match nodata {
-                Some(sentinel) if index % 7 == 3 => sentinel,
-                _ => T::from_le_slice(&splitmix(seed, index)),
+                Some(sentinel) if index % 7 == 3 => T::of_nodata(sentinel),
+                _ => {
+                    let halves = [splitmix(seed, index), splitmix(seed + 1000, index)];
+                    T::from_le_slice(&halves.concat())
+                }
             })
             .collect();
         band(values, nodata)
     }
 
-    fn float_values<T: Sample>(count: usize, seed: u64, absent: T) -> Vec<T> {
+    fn float_values<T: F64Sample>(count: usize, seed: u64, absent: T) -> Vec<T> {
         (0..count)
             .map(|index| {
                 let value = T::from_le_slice(&splitmix(seed, index));
@@ -4109,7 +4222,7 @@ mod tests {
         format: SampleFormat,
         (width, height): (usize, usize),
         seed: u64,
-        nodata: Option<f64>,
+        nodata: Option<Nodata>,
     ) -> TypedSamples {
         let count = width * height;
         match format {
@@ -4132,25 +4245,64 @@ mod tests {
                 TypedSamples::I32 { values, nodata }
             }),
             SampleFormat::F32 => {
-                let absent = nodata.map_or(f32::NAN, |nodata| nodata as f32);
+                let absent = sample_nodata::<f32>(nodata).unwrap().unwrap_or(f32::NAN);
                 TypedSamples::F32(float_values(count, seed, absent))
             }
             SampleFormat::F64 => {
-                TypedSamples::F64(float_values(count, seed, nodata.unwrap_or(f64::NAN)))
+                let absent = sample_nodata::<f64>(nodata).unwrap().unwrap_or(f64::NAN);
+                TypedSamples::F64(float_values(count, seed, absent))
             }
+            SampleFormat::I64 => integer_band(count, seed, nodata, |values, nodata| {
+                TypedSamples::I64 { values, nodata }
+            }),
+            SampleFormat::U64 => integer_band(count, seed, nodata, |values, nodata| {
+                TypedSamples::U64 { values, nodata }
+            }),
+            SampleFormat::CI16 => integer_band(count, seed, nodata, |values, nodata| {
+                TypedSamples::CI16 { values, nodata }
+            }),
+            SampleFormat::CI32 => integer_band(count, seed, nodata, |values, nodata| {
+                TypedSamples::CI32 { values, nodata }
+            }),
+            SampleFormat::CF32 => integer_band(count, seed, nodata, |values, nodata| {
+                TypedSamples::CF32 { values, nodata }
+            }),
+            SampleFormat::CF64 => integer_band(count, seed, nodata, |values, nodata| {
+                TypedSamples::CF64 { values, nodata }
+            }),
         }
     }
 
-    fn declared_nodata(format: SampleFormat, declared: bool) -> Option<f64> {
-        declared.then(|| format.integer_range().map_or(-9999.0, |(_, high)| high))
+    fn declared_nodata(format: SampleFormat, declared: bool) -> Option<Nodata> {
+        declared.then(|| match format.integer_range() {
+            Some(range) => Nodata::parse(format, &range.end().to_string()).unwrap(),
+            None => Nodata::F64(-9999.0),
+        })
     }
 
     fn stored_bytes(band: &TypedSamples, format: SampleFormat) -> Vec<u8> {
-        let mut bytes = Vec::new();
-        for value in band.widened() {
-            format.encode(value, &mut bytes);
+        fn le_bytes<T: Sample>(values: &[T]) -> Vec<u8> {
+            let mut bytes = Vec::new();
+            for value in values {
+                value.push_le(&mut bytes);
+            }
+            bytes
         }
-        bytes
+        match band {
+            TypedSamples::I64 { values, .. } => le_bytes(values),
+            TypedSamples::U64 { values, .. } => le_bytes(values),
+            TypedSamples::CI16 { values, .. } => le_bytes(values),
+            TypedSamples::CI32 { values, .. } => le_bytes(values),
+            TypedSamples::CF32 { values, .. } => le_bytes(values),
+            TypedSamples::CF64 { values, .. } => le_bytes(values),
+            fits_f64 => {
+                let mut bytes = Vec::new();
+                for value in fits_f64.widened().unwrap() {
+                    format.encode(value, &mut bytes).unwrap();
+                }
+                bytes
+            }
+        }
     }
 
     fn assert_same_samples(got: &TypedSamples, want: &TypedSamples, what: &str) {
@@ -4159,11 +4311,18 @@ mod tests {
             (TypedSamples::F32(_), TypedSamples::F32(_))
                 | (TypedSamples::F64(_), TypedSamples::F64(_))
         );
+        if want.format().is_complex() {
+            assert_eq!(got.format(), want.format(), "{what}");
+            // random complex float samples include NaN, which is unequal to itself
+            let same = stored_bytes(got, got.format()) == stored_bytes(want, want.format());
+            assert!(same, "{what}");
+            return;
+        }
         if !float {
             assert_eq!(got, want, "{what}");
             return;
         }
-        let (got, want) = (got.widened(), want.widened());
+        let (got, want) = (got.widened().unwrap(), want.widened().unwrap());
         assert_eq!(got.len(), want.len(), "{what}: size");
         for (index, (&got, &want)) in got.iter().zip(&want).enumerate() {
             assert!(
@@ -4190,6 +4349,9 @@ mod tests {
         samples_per_pixel: usize,
         sample_bytes: usize,
     ) -> Vec<u8> {
+        if predictor == 1 {
+            return raw.to_vec();
+        }
         let values_per_row = width * samples_per_pixel;
         let row_bytes = values_per_row * sample_bytes;
         let mut out = Vec::with_capacity(raw.len());
@@ -4233,10 +4395,11 @@ mod tests {
         let side = 16usize;
         let predictor_cases = SampleFormat::ALL.into_iter().flat_map(|format| {
             // tiff predictor 2 differences whole samples of any format, predictor 3 differences float bytes
-            let predictors: &[u16] = if format.integer_range().is_some() {
-                &[2]
-            } else {
-                &[2, 3]
+            let predictors: &[u16] = match format {
+                SampleFormat::F32 | SampleFormat::F64 => &[2, 3],
+                // libtiff PredictorSetup refuses 128 bit samples
+                SampleFormat::CF64 => &[1],
+                _ => &[2],
             };
             predictors.iter().map(move |&predictor| (format, predictor))
         });
@@ -4489,13 +4652,17 @@ mod tests {
             TypedSamples::I32 { nodata, .. } => (SampleFormat::I32, nodata.map(f64::from)),
             TypedSamples::F32(_) => (SampleFormat::F32, None),
             TypedSamples::F64(_) => (SampleFormat::F64, None),
+            other => panic!("{} samples do not fit an f64", other.format().name()),
         }
     }
 
     #[test]
     fn typed_reads_give_masked_pixels_the_sentinel_and_refuse_an_integer_mask_without_one() {
         let opaque = |col: u32, row: u32| !(col + row).is_multiple_of(3);
-        for format in SampleFormat::ALL {
+        for format in SampleFormat::ALL
+            .into_iter()
+            .filter(|format| format.fits_f64())
+        {
             for nodata in [Some("0"), None] {
                 let what = format!("{} nodata {nodata:?}", format.name());
                 let mut level = masked_cog_level((96, 64), 2, 1, format, opaque);
@@ -4515,7 +4682,7 @@ mod tests {
                 for (band, got) in bands.iter().enumerate() {
                     let sentinel = if integer { Some(0.0) } else { None };
                     assert_eq!(format_and_nodata(got), (format, sentinel), "{what}");
-                    let values = got.widened();
+                    let values = got.widened().unwrap();
                     for row in 0..64u32 {
                         for col in 0..96u32 {
                             let index = (row * 96 + col) as usize;
@@ -4539,7 +4706,10 @@ mod tests {
     #[test]
     fn masked_reads_give_the_mask_as_validity_beside_every_format() {
         let opaque = |col: u32, row: u32| !(col + row).is_multiple_of(3);
-        for format in SampleFormat::ALL {
+        for format in SampleFormat::ALL
+            .into_iter()
+            .filter(|format| format.fits_f64())
+        {
             let what = format.name();
             let tiff = build_masked_cog(&[masked_cog_level((96, 64), 2, 1, format, opaque)]);
             let reader = CogReader::open(tiff.as_slice()).unwrap();
@@ -4548,7 +4718,7 @@ mod tests {
             let read = reader.read_window_masked(0, 0, 0, 100, 64).unwrap();
             assert_eq!(read.bands.len(), 2, "{what}");
             for (band, got) in read.bands.iter().enumerate() {
-                let values = got.widened();
+                let values = got.widened().unwrap();
                 for row in 0..64u32 {
                     for col in 0..100u32 {
                         let index = (row * 100 + col) as usize;
@@ -5741,10 +5911,15 @@ mod tests {
             SampleFormat::I32 => "Int32",
             SampleFormat::F32 => "Float32",
             SampleFormat::F64 => "Float64",
+            other => panic!("{what}: {} samples", other.name()),
         };
         for band in gdalinfo["bands"].as_array().unwrap() {
             assert_eq!(band["type"], gdal_type, "{what}");
-            assert_eq!(layout.nodata(), band["noDataValue"].as_f64(), "{what}");
+            assert_eq!(
+                layout.nodata(),
+                band["noDataValue"].as_f64().map(Nodata::F64),
+                "{what}"
+            );
         }
         assert_metadata_matches_gdalinfo(directory, gdalinfo, what);
 

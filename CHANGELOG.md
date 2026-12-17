@@ -4,6 +4,19 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-17
+
+### Added
+
+- 2026-12-17: Int64, UInt64, CInt16, CInt32, CFloat32 and CFloat64 samples. `SampleFormat` and `TypedSamples` have `I64`, `U64`, `CI16`, `CI32`, `CF32` and `CF64`, with complex samples as `Complex { real, imaginary }`. They read through every codec but LERC, JPEG, WebP and CCITT, in either byte order and interleave, with horizontal differencing on samples of up to 64 bits as libtiff applies it. `tests/samples_past_f64.rs` reads 6 files GDAL 3.13.3 wrote, every sample equal.
+- 2026-12-17: `SampleFormat::is_float`, `is_complex` and `fits_f64`, `TypedSamples::format` and `sample_nodata`.
+
+### Changed
+
+- 2026-12-17: a nodata value is a `Nodata`, `F64`, `I64` or `U64`, in `CogLevel::nodata` and `check_nodata`. `GDAL_NODATA` of a 64 bit integer tiff is parsed as that integer, so a value past 2^53 is exact, and `-9999.0` is -9999 as GDAL reads it.
+- 2026-12-17: `TypedSamples::widened`, `SampleFormat::encode` and `SampleFormat::decode` return a `Result`, failing for a format whose samples do not fit an f64. `SampleFormat::integer_range` is a range of `i128`.
+- 2026-12-17: `from_f64` and `to_f64` are in the trait `F64Sample`, which 64 bit integer and complex samples do not implement.
+
 ## [0.2.5] - 2026-12-17
 
 ### Added

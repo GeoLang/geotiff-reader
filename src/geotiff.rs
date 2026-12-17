@@ -1,5 +1,7 @@
 use crate::Error;
+use std::fmt;
 use std::io;
+use std::ops::RangeInclusive;
 
 #[derive(Debug, Clone)]
 pub struct GeoTiffMetadata {
@@ -201,10 +203,16 @@ pub enum SampleFormat {
     I32,
     F32,
     F64,
+    I64,
+    U64,
+    CI16,
+    CI32,
+    CF32,
+    CF64,
 }
 
 impl SampleFormat {
-    pub const ALL: [SampleFormat; 8] = [
+    pub const ALL: [SampleFormat; 14] = [
         SampleFormat::U8,
         SampleFormat::I8,
         SampleFormat::U16,
@@ -213,14 +221,25 @@ impl SampleFormat {
         SampleFormat::I32,
         SampleFormat::F32,
         SampleFormat::F64,
+        SampleFormat::I64,
+        SampleFormat::U64,
+        SampleFormat::CI16,
+        SampleFormat::CI32,
+        SampleFormat::CF32,
+        SampleFormat::CF64,
     ];
 
     pub fn bits(self) -> u16 {
         match self {
             SampleFormat::U8 | SampleFormat::I8 => 8,
             SampleFormat::U16 | SampleFormat::I16 => 16,
-            SampleFormat::U32 | SampleFormat::I32 | SampleFormat::F32 => 32,
-            SampleFormat::F64 => 64,
+            SampleFormat::U32 | SampleFormat::I32 | SampleFormat::F32 | SampleFormat::CI16 => 32,
+            SampleFormat::F64
+            | SampleFormat::I64
+            | SampleFormat::U64
+            | SampleFormat::CI32
+            | SampleFormat::CF32 => 64,
+            SampleFormat::CF64 => 128,
         }
     }
 
@@ -230,9 +249,11 @@ impl SampleFormat {
 
     pub fn tag_value(self) -> u16 {
         match self {
-            SampleFormat::U8 | SampleFormat::U16 | SampleFormat::U32 => 1,
-            SampleFormat::I8 | SampleFormat::I16 | SampleFormat::I32 => 2,
+            SampleFormat::U8 | SampleFormat::U16 | SampleFormat::U32 | SampleFormat::U64 => 1,
+            SampleFormat::I8 | SampleFormat::I16 | SampleFormat::I32 | SampleFormat::I64 => 2,
             SampleFormat::F32 | SampleFormat::F64 => 3,
+            SampleFormat::CI16 | SampleFormat::CI32 => 5,
+            SampleFormat::CF32 | SampleFormat::CF64 => 6,
         }
     }
 
@@ -246,6 +267,12 @@ impl SampleFormat {
             SampleFormat::I32 => "i32",
             SampleFormat::F32 => "f32",
             SampleFormat::F64 => "f64",
+            SampleFormat::I64 => "i64",
+            SampleFormat::U64 => "u64",
+            SampleFormat::CI16 => "ci16",
+            SampleFormat::CI32 => "ci32",
+            SampleFormat::CF32 => "cf32",
+            SampleFormat::CF64 => "cf64",
         }
     }
 
@@ -259,37 +286,82 @@ impl SampleFormat {
             .find(|f| f.bits() == bits && f.tag_value() == tag_value)
     }
 
-    pub fn integer_range(self) -> Option<(f64, f64)> {
+    pub fn integer_range(self) -> Option<RangeInclusive<i128>> {
         match self {
-            SampleFormat::U8 => Some((0.0, 255.0)),
-            SampleFormat::I8 => Some((-128.0, 127.0)),
-            SampleFormat::U16 => Some((0.0, 65535.0)),
-            SampleFormat::I16 => Some((-32768.0, 32767.0)),
-            SampleFormat::U32 => Some((0.0, 4294967295.0)),
-            SampleFormat::I32 => Some((-2147483648.0, 2147483647.0)),
-            SampleFormat::F32 | SampleFormat::F64 => None,
+            SampleFormat::U8 => Some(0..=u8::MAX.into()),
+            SampleFormat::I8 => Some(i8::MIN.into()..=i8::MAX.into()),
+            SampleFormat::U16 => Some(0..=u16::MAX.into()),
+            SampleFormat::I16 => Some(i16::MIN.into()..=i16::MAX.into()),
+            SampleFormat::U32 => Some(0..=u32::MAX.into()),
+            SampleFormat::I32 => Some(i32::MIN.into()..=i32::MAX.into()),
+            SampleFormat::I64 => Some(i64::MIN.into()..=i64::MAX.into()),
+            SampleFormat::U64 => Some(0..=u64::MAX.into()),
+            SampleFormat::F32
+            | SampleFormat::F64
+            | SampleFormat::CI16
+            | SampleFormat::CI32
+            | SampleFormat::CF32
+            | SampleFormat::CF64 => None,
         }
     }
 
-    pub fn encode(self, value: f64, out: &mut Vec<u8>) {
-        let value = match self.integer_range() {
-            Some((low, high)) => value.round().clamp(low, high),
-            None => value,
-        };
+    pub fn is_float(self) -> bool {
+        matches!(self, SampleFormat::F32 | SampleFormat::F64)
+    }
+
+    pub fn fits_f64(self) -> bool {
         match self {
-            SampleFormat::U8 => u8::from_f64(value).push_le(out),
-            SampleFormat::I8 => i8::from_f64(value).push_le(out),
-            SampleFormat::U16 => u16::from_f64(value).push_le(out),
-            SampleFormat::I16 => i16::from_f64(value).push_le(out),
-            SampleFormat::U32 => u32::from_f64(value).push_le(out),
-            SampleFormat::I32 => i32::from_f64(value).push_le(out),
-            SampleFormat::F32 => f32::from_f64(value).push_le(out),
+            SampleFormat::U8
+            | SampleFormat::I8
+            | SampleFormat::U16
+            | SampleFormat::I16
+            | SampleFormat::U32
+            | SampleFormat::I32
+            | SampleFormat::F32
+            | SampleFormat::F64 => true,
+            SampleFormat::I64
+            | SampleFormat::U64
+            | SampleFormat::CI16
+            | SampleFormat::CI32
+            | SampleFormat::CF32
+            | SampleFormat::CF64 => false,
+        }
+    }
+
+    pub fn is_complex(self) -> bool {
+        matches!(
+            self,
+            SampleFormat::CI16 | SampleFormat::CI32 | SampleFormat::CF32 | SampleFormat::CF64
+        )
+    }
+
+    fn not_f64(self) -> Error {
+        Error::InvalidInput(format!("{} samples do not fit an f64", self.name()))
+    }
+
+    pub fn encode(self, value: f64, out: &mut Vec<u8>) -> Result<(), Error> {
+        // rust float to integer casts saturate at the type's range and send NaN to 0
+        match self {
+            SampleFormat::U8 => (value.round() as u8).push_le(out),
+            SampleFormat::I8 => (value.round() as i8).push_le(out),
+            SampleFormat::U16 => (value.round() as u16).push_le(out),
+            SampleFormat::I16 => (value.round() as i16).push_le(out),
+            SampleFormat::U32 => (value.round() as u32).push_le(out),
+            SampleFormat::I32 => (value.round() as i32).push_le(out),
+            SampleFormat::F32 => (value as f32).push_le(out),
             SampleFormat::F64 => value.push_le(out),
+            SampleFormat::I64
+            | SampleFormat::U64
+            | SampleFormat::CI16
+            | SampleFormat::CI32
+            | SampleFormat::CF32
+            | SampleFormat::CF64 => return Err(self.not_f64()),
         }
+        Ok(())
     }
 
-    pub fn decode(self, bytes: &[u8]) -> f64 {
-        match self {
+    pub fn decode(self, bytes: &[u8]) -> Result<f64, Error> {
+        Ok(match self {
             SampleFormat::U8 => u8::from_le_slice(bytes).to_f64(),
             SampleFormat::I8 => i8::from_le_slice(bytes).to_f64(),
             SampleFormat::U16 => u16::from_le_slice(bytes).to_f64(),
@@ -298,22 +370,119 @@ impl SampleFormat {
             SampleFormat::I32 => i32::from_le_slice(bytes).to_f64(),
             SampleFormat::F32 => f32::from_le_slice(bytes).to_f64(),
             SampleFormat::F64 => f64::from_le_slice(bytes),
+            SampleFormat::I64
+            | SampleFormat::U64
+            | SampleFormat::CI16
+            | SampleFormat::CI32
+            | SampleFormat::CF32
+            | SampleFormat::CF64 => return Err(self.not_f64()),
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Complex<T> {
+    pub real: T,
+    pub imaginary: T,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum Nodata {
+    F64(f64),
+    I64(i64),
+    U64(u64),
+}
+
+impl PartialEq for Nodata {
+    fn eq(&self, other: &Nodata) -> bool {
+        match (*self, *other) {
+            (Nodata::F64(a), Nodata::F64(b)) => a == b || (a.is_nan() && b.is_nan()),
+            (Nodata::I64(a), Nodata::I64(b)) => a == b,
+            (Nodata::U64(a), Nodata::U64(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
+impl Nodata {
+    pub fn parse(format: SampleFormat, text: &str) -> Option<Nodata> {
+        let text = text.trim();
+        // gdal reads GDAL_NODATA "-9999.0" of an Int64 tiff as -9999
+        let integer = text
+            .split_once('.')
+            .filter(|(_, fraction)| fraction.bytes().all(|digit| digit == b'0'))
+            .map_or(text, |(integer, _)| integer);
+        match format {
+            SampleFormat::I64 => integer.parse().ok().map(Nodata::I64),
+            SampleFormat::U64 => integer.parse().ok().map(Nodata::U64),
+            // gdal GTiffDataset narrows GDAL_NODATA to float on 32 bit float bands, as grids.cpp GTiffGrid does
+            SampleFormat::F32 => text
+                .parse::<f64>()
+                .ok()
+                .map(|value| Nodata::F64(f64::from(value as f32))),
+            _ => text.parse().ok().map(Nodata::F64),
+        }
+    }
+
+    pub fn f64(self) -> Option<f64> {
+        match self {
+            Nodata::F64(value) => Some(value),
+            Nodata::I64(_) | Nodata::U64(_) => None,
+        }
+    }
+}
+
+macro_rules! impl_from_nodata {
+    ($($sample:ty => $variant:ident),*) => {$(
+        impl From<$sample> for Nodata {
+            fn from(value: $sample) -> Self {
+                Nodata::$variant(value.into())
+            }
+        }
+    )*};
+}
+
+impl_from_nodata!(
+    u8 => F64, i8 => F64, u16 => F64, i16 => F64, u32 => F64, i32 => F64, f64 => F64,
+    i64 => I64, u64 => U64
+);
+
+impl fmt::Display for Nodata {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            // gdal spells a non-finite GDAL_NODATA in lowercase
+            Nodata::F64(value) if value.is_nan() => formatter.write_str("nan"),
+            Nodata::F64(value) => write!(formatter, "{value}"),
+            Nodata::I64(value) => write!(formatter, "{value}"),
+            Nodata::U64(value) => write!(formatter, "{value}"),
         }
     }
 }
 
 pub trait Sample: Copy + PartialEq {
+    type Nodata: Sample;
     const FORMAT: SampleFormat;
+    const ZERO: Self;
+    const ABSENT_WITHOUT_NODATA: Self;
     fn from_le_slice(bytes: &[u8]) -> Self;
     fn push_le(self, out: &mut Vec<u8>);
+    fn nodata(declared: Nodata) -> Option<Self::Nodata>;
+    fn of_nodata(nodata: Self::Nodata) -> Self;
+    fn is_nodata(self, nodata: Self::Nodata) -> bool;
+}
+
+pub trait F64Sample: Sample<Nodata = Self> {
     fn from_f64(value: f64) -> Self;
     fn to_f64(self) -> f64;
 }
 
 macro_rules! impl_sample {
-    ($($sample:ty => $format:ident),*) => {$(
+    ($($sample:ident => $format:ident, $absent:expr, $nodata:expr, $is_nodata:expr;)*) => {$(
         impl Sample for $sample {
+            type Nodata = $sample;
             const FORMAT: SampleFormat = SampleFormat::$format;
+            const ZERO: Self = 0 as $sample;
+            const ABSENT_WITHOUT_NODATA: Self = $absent;
 
             fn from_le_slice(bytes: &[u8]) -> Self {
                 Self::from_le_bytes(bytes[..size_of::<Self>()].try_into().unwrap())
@@ -323,6 +492,54 @@ macro_rules! impl_sample {
                 out.extend_from_slice(&self.to_le_bytes());
             }
 
+            fn nodata(declared: Nodata) -> Option<Self> {
+                $nodata(declared)
+            }
+
+            fn of_nodata(nodata: Self) -> Self {
+                nodata
+            }
+
+            fn is_nodata(self, nodata: Self) -> bool {
+                $is_nodata(self, nodata)
+            }
+        }
+    )*};
+}
+
+fn whole_nodata<T: F64Sample>(declared: Nodata) -> Option<T> {
+    let value = declared.f64()?;
+    let nodata = T::from_f64(value);
+    (nodata.to_f64() == value).then_some(nodata)
+}
+
+impl_sample! {
+    u8 => U8, 0, whole_nodata, |value, nodata| value == nodata;
+    i8 => I8, 0, whole_nodata, |value, nodata| value == nodata;
+    u16 => U16, 0, whole_nodata, |value, nodata| value == nodata;
+    i16 => I16, 0, whole_nodata, |value, nodata| value == nodata;
+    u32 => U32, 0, whole_nodata, |value, nodata| value == nodata;
+    i32 => I32, 0, whole_nodata, |value, nodata| value == nodata;
+    f32 => F32, f32::NAN, |declared: Nodata| {
+        let value = declared.f64()?;
+        let nodata = value as f32;
+        (value.is_nan() || f64::from(nodata) == value).then_some(nodata)
+    }, |value: f32, nodata: f32| value == nodata || (value.is_nan() && nodata.is_nan());
+    f64 => F64, f64::NAN, Nodata::f64,
+        |value: f64, nodata: f64| value == nodata || (value.is_nan() && nodata.is_nan());
+    i64 => I64, 0, |declared| match declared {
+        Nodata::I64(value) => Some(value),
+        Nodata::F64(_) | Nodata::U64(_) => None,
+    }, |value, nodata| value == nodata;
+    u64 => U64, 0, |declared| match declared {
+        Nodata::U64(value) => Some(value),
+        Nodata::F64(_) | Nodata::I64(_) => None,
+    }, |value, nodata| value == nodata;
+}
+
+macro_rules! impl_f64_sample {
+    ($($sample:ty),*) => {$(
+        impl F64Sample for $sample {
             fn from_f64(value: f64) -> Self {
                 // rust float to integer casts saturate at the type's range and send NaN to 0
                 value as Self
@@ -335,46 +552,87 @@ macro_rules! impl_sample {
     )*};
 }
 
-impl_sample!(u8 => U8, i8 => I8, u16 => U16, i16 => I16, u32 => U32, i32 => I32, f32 => F32);
+impl_f64_sample!(u8, i8, u16, i16, u32, i32, f32, f64);
 
-impl Sample for f64 {
-    const FORMAT: SampleFormat = SampleFormat::F64;
+macro_rules! impl_complex_sample {
+    ($($component:ty => $format:ident, $real_is_nodata:expr;)*) => {$(
+        impl Sample for Complex<$component> {
+            // gdal compares the nodata of a complex band, a double, with the real part
+            type Nodata = f64;
+            const FORMAT: SampleFormat = SampleFormat::$format;
+            const ZERO: Self = Complex {
+                real: 0 as $component,
+                imaginary: 0 as $component,
+            };
+            const ABSENT_WITHOUT_NODATA: Self = Self::ZERO;
 
-    fn from_le_slice(bytes: &[u8]) -> Self {
-        Self::from_le_bytes(bytes[..8].try_into().unwrap())
-    }
+            fn from_le_slice(bytes: &[u8]) -> Self {
+                Complex {
+                    real: <$component>::from_le_slice(bytes),
+                    imaginary: <$component>::from_le_slice(&bytes[size_of::<$component>()..]),
+                }
+            }
 
-    fn push_le(self, out: &mut Vec<u8>) {
-        out.extend_from_slice(&self.to_le_bytes());
-    }
+            fn push_le(self, out: &mut Vec<u8>) {
+                self.real.push_le(out);
+                self.imaginary.push_le(out);
+            }
 
-    fn from_f64(value: f64) -> Self {
-        value
-    }
+            fn nodata(declared: Nodata) -> Option<f64> {
+                declared.f64()
+            }
 
-    fn to_f64(self) -> f64 {
-        self
-    }
+            fn of_nodata(nodata: f64) -> Self {
+                Complex {
+                    real: nodata as $component,
+                    ..Self::ZERO
+                }
+            }
+
+            fn is_nodata(self, nodata: f64) -> bool {
+                $real_is_nodata(self.real, nodata)
+            }
+        }
+    )*};
 }
 
-pub fn check_nodata(format: SampleFormat, nodata: Option<f64>) -> Result<(), Error> {
-    let Some(value) = nodata else {
-        return Ok(());
-    };
-    let representable = match format.integer_range() {
-        Some((low, high)) => {
-            value.is_finite() && value.fract() == 0.0 && value >= low && value <= high
-        }
-        None if format == SampleFormat::F32 => value.is_nan() || f64::from(value as f32) == value,
-        None => true,
-    };
-    if representable {
-        return Ok(());
+impl_complex_sample! {
+    i16 => CI16, |real: i16, nodata| f64::from(real) == nodata;
+    i32 => CI32, |real: i32, nodata| f64::from(real) == nodata;
+    f32 => CF32, |real: f32, nodata: f64| real.is_nodata(nodata as f32);
+    f64 => CF64, f64::is_nodata;
+}
+
+pub fn sample_nodata<T: Sample>(declared: Option<Nodata>) -> Result<Option<T::Nodata>, Error> {
+    declared
+        .map(|declared| {
+            T::nodata(declared).ok_or_else(|| {
+                Error::InvalidInput(format!(
+                    "nodata {declared} is not exactly representable as {}",
+                    T::FORMAT.name()
+                ))
+            })
+        })
+        .transpose()
+}
+
+pub fn check_nodata(format: SampleFormat, nodata: Option<Nodata>) -> Result<(), Error> {
+    match format {
+        SampleFormat::U8 => sample_nodata::<u8>(nodata).map(drop),
+        SampleFormat::I8 => sample_nodata::<i8>(nodata).map(drop),
+        SampleFormat::U16 => sample_nodata::<u16>(nodata).map(drop),
+        SampleFormat::I16 => sample_nodata::<i16>(nodata).map(drop),
+        SampleFormat::U32 => sample_nodata::<u32>(nodata).map(drop),
+        SampleFormat::I32 => sample_nodata::<i32>(nodata).map(drop),
+        SampleFormat::F32 => sample_nodata::<f32>(nodata).map(drop),
+        SampleFormat::F64 => sample_nodata::<f64>(nodata).map(drop),
+        SampleFormat::I64 => sample_nodata::<i64>(nodata).map(drop),
+        SampleFormat::U64 => sample_nodata::<u64>(nodata).map(drop),
+        SampleFormat::CI16 => sample_nodata::<Complex<i16>>(nodata).map(drop),
+        SampleFormat::CI32 => sample_nodata::<Complex<i32>>(nodata).map(drop),
+        SampleFormat::CF32 => sample_nodata::<Complex<f32>>(nodata).map(drop),
+        SampleFormat::CF64 => sample_nodata::<Complex<f64>>(nodata).map(drop),
     }
-    Err(Error::InvalidInput(format!(
-        "nodata {value} is not exactly representable as {}",
-        format.name()
-    )))
 }
 
 #[derive(Debug, Clone)]
@@ -524,7 +782,7 @@ pub fn read_geotiff_bands(data: &[u8]) -> Result<GeoTiffBands, Error> {
             let dest = row0 * width as usize + pixel;
             for (band, values) in band_values.iter_mut().enumerate() {
                 let off = (pixel * samples as usize + band) * sample_bytes;
-                values[dest] = format.decode(&strip[off..]);
+                values[dest] = format.decode(&strip[off..])?;
             }
         }
     }

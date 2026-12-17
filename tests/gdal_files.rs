@@ -192,7 +192,7 @@ fn test_typed_reads_of_gdal_predictor_files_keep_the_file_type_and_its_values() 
             let wide = reader
                 .read_window(index, 0, 0, level.width, level.height)
                 .unwrap();
-            assert_eq!(typed[0].widened(), wide, "level {index}");
+            assert_eq!(typed[0].widened().unwrap(), wide, "level {index}");
         }
     }
 
@@ -562,28 +562,23 @@ fn test_cog_reader_opens_files_without_a_pixel_grid_and_names_why() {
 }
 
 #[test]
-fn test_cog_reader_names_the_gdal_types_it_does_not_read() {
-    let mut int64 = GDAL_LZMA.to_vec();
-    let set_short = |tiff: &mut Vec<u8>, tag: u16, value: u16| {
-        let count = u16::from_le_bytes([tiff[8], tiff[9]]) as usize;
+fn test_cog_reader_names_the_gdal_type_it_does_not_read() {
+    let mut complex = GDAL_LZMA.to_vec();
+    let mut set_short = |tag: u16, value: u16| {
+        let count = u16::from_le_bytes([complex[8], complex[9]]) as usize;
         let entry = (0..count)
             .map(|index| 10 + index * 12)
-            .find(|&at| u16::from_le_bytes([tiff[at], tiff[at + 1]]) == tag)
+            .find(|&at| u16::from_le_bytes([complex[at], complex[at + 1]]) == tag)
             .unwrap();
-        tiff[entry + 8..entry + 10].copy_from_slice(&value.to_le_bytes());
+        complex[entry + 8..entry + 10].copy_from_slice(&value.to_le_bytes());
     };
-    set_short(&mut int64, 258, 64);
-    set_short(&mut int64, 339, 2);
-    let err = CogReader::open(int64.as_slice()).err().unwrap().to_string();
-    assert!(err.contains("Int64"), "{err}");
-    let mut complex = GDAL_LZMA.to_vec();
-    set_short(&mut complex, 258, 64);
-    set_short(&mut complex, 339, 6);
+    set_short(258, 32);
+    set_short(339, 6);
     let err = CogReader::open(complex.as_slice())
         .err()
         .unwrap()
         .to_string();
-    assert!(err.contains("CFloat32"), "{err}");
+    assert!(err.contains("CFloat16"), "{err}");
 }
 
 #[test]

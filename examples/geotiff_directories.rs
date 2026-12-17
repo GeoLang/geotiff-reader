@@ -1,4 +1,4 @@
-use geotiff_reader::{GeoTiffDirectories, GeoTiffDirectory, SampleFormat};
+use geotiff_reader::{GeoTiffDirectories, GeoTiffDirectory, Nodata, SampleFormat};
 use std::error::Error;
 use std::fmt::Display;
 use std::fs::File;
@@ -14,14 +14,13 @@ fn joined(values: &[f64]) -> String {
 
 fn print_directory(index: usize, directory: &GeoTiffDirectory) {
     let layout = &directory.layout;
-    let nodata = layout.nodata().map(|nodata| {
-        // gdalinfo prints float32 nodata with the fewest digits that read back as the same float
-        if layout.sample_format() == SampleFormat::F32 {
-            (nodata as f32).to_string()
-        } else {
-            nodata.to_string()
-        }
-    });
+    let nodata = layout
+        .nodata()
+        .map(|nodata| match (layout.sample_format(), nodata) {
+            // gdalinfo prints float32 nodata with the fewest digits that read back as the same float
+            (SampleFormat::F32, Nodata::F64(value)) => (value as f32).to_string(),
+            _ => nodata.to_string(),
+        });
     println!(
         "ifd={index} new_subfile_type={} width={} height={} bands={} sample_format={} \
          planar_configuration={} photometric_interpretation={} tiled={} block_width={} \
@@ -98,7 +97,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         );
         let bands = grids.read_window_typed(index, 0, 0, width, height)?;
         for (band_index, band) in bands.iter().enumerate() {
-            let stored = band.widened();
+            let stored = band.widened()?;
             println!(
                 "ifd={index} band={band_index} checksum={} first_value={} centre_value={} \
                  last_value={}",
