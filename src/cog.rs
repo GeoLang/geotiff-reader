@@ -178,6 +178,10 @@ impl CogLevel {
     pub fn tiled(&self) -> bool {
         !self.striped
     }
+
+    pub fn south_up(&self) -> bool {
+        self.south_up
+    }
 }
 
 // tiff packs each row of samples narrower than a byte, or of 12 bits, into whole bytes

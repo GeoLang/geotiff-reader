@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.2.5] - 2026-12-17
+
+### Added
+
+- 2026-12-17: `CogLevel::south_up` is true for a tiff stored from south to north, whose rows `CogReader` reverses.
+
 ## [0.2.4] - 2026-12-13
 
 ### Added

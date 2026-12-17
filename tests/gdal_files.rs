@@ -486,6 +486,7 @@ fn test_cog_reader_applies_a_striped_mask_through_a_short_last_strip() {
 #[test]
 fn test_cog_reader_reads_a_south_up_file_north_up() {
     let south_up = CogReader::open(GDAL_SOUTH_UP).unwrap();
+    assert!(south_up.levels()[0].south_up());
     let meta = south_up.meta().unwrap();
     // gdalinfo gives the file origin 7.333, 46.656 and pixels 0.000291666 by +0.000275
     assert!((meta.origin_x - 7.333).abs() < 1e-12);
