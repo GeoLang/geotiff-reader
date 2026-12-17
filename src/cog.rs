@@ -749,9 +749,26 @@ fn lerc_values<T: lerc::Sample, const BYTES: usize>(
     Ok(values.into_iter().flat_map(le_bytes).collect())
 }
 
-fn jpeg_pixels(jpeg: &JpegBlocks, block: Vec<u8>) -> Result<Vec<u8>, Error> {
+fn check_block_size(
+    codec: &str,
+    (columns, rows): (usize, usize),
+    (tile_columns, tile_rows): (usize, usize),
+) -> Result<(), Error> {
+    if (columns, rows) == (tile_columns, tile_rows) {
+        return Ok(());
+    }
+    Err(Error::Format(format!(
+        "{codec} block is {columns}x{rows} pixels, and its tile is {tile_columns}x{tile_rows}"
+    )))
+}
+
+fn jpeg_pixels(
+    jpeg: &JpegBlocks,
+    block: Vec<u8>,
+    tile_size: (usize, usize),
+) -> Result<Vec<u8>, Error> {
     if jpeg.tables.is_empty() {
-        return decoded_jpeg(block, jpeg.encoded_colour);
+        return decoded_jpeg(block, jpeg.encoded_colour, tile_size);
     }
     let Some(scan) = block.strip_prefix(&[0xFF, 0xD8]) else {
         return Err(Error::Format(
@@ -759,7 +776,11 @@ fn jpeg_pixels(jpeg: &JpegBlocks, block: Vec<u8>) -> Result<Vec<u8>, Error> {
         ));
     };
     // zune-jpeg and the turbojpeg crate take no separate tables stream, so the tables run on into the block as in image-tiff
-    decoded_jpeg([jpeg.tables.as_slice(), scan].concat(), jpeg.encoded_colour)
+    decoded_jpeg(
+        [jpeg.tables.as_slice(), scan].concat(),
+        jpeg.encoded_colour,
+        tile_size,
+    )
 }
 
 fn jpeg_colour_mismatch(found: impl std::fmt::Debug, encoded_colour: JpegColour) -> Error {
@@ -770,7 +791,11 @@ fn jpeg_colour_mismatch(found: impl std::fmt::Debug, encoded_colour: JpegColour)
 }
 
 #[cfg(not(feature = "turbojpeg"))]
-fn decoded_jpeg(stream: Vec<u8>, encoded_colour: JpegColour) -> Result<Vec<u8>, Error> {
+fn decoded_jpeg(
+    stream: Vec<u8>,
+    encoded_colour: JpegColour,
+    tile_size: (usize, usize),
+) -> Result<Vec<u8>, Error> {
     use zune_jpeg::JpegDecoder;
     use zune_jpeg::errors::DecodeErrors;
     use zune_jpeg::zune_core::bytestream::ZCursor;
@@ -790,6 +815,8 @@ fn decoded_jpeg(stream: Vec<u8>, encoded_colour: JpegColour) -> Result<Vec<u8>, 
     let failed = |error: DecodeErrors| Error::Format(format!("jpeg block: {error}"));
     let mut decoder = JpegDecoder::new_with_options(ZCursor::new(stream), options);
     decoder.decode_headers().map_err(failed)?;
+    let size = decoder.dimensions().expect("decode_headers succeeded");
+    check_block_size("jpeg", size, tile_size)?;
     let found = decoder
         .input_colorspace()
         .expect("decode_headers succeeded");
@@ -806,12 +833,17 @@ fn decoded_jpeg(stream: Vec<u8>, encoded_colour: JpegColour) -> Result<Vec<u8>, 
 }
 
 #[cfg(feature = "turbojpeg")]
-fn decoded_jpeg(stream: Vec<u8>, encoded_colour: JpegColour) -> Result<Vec<u8>, Error> {
+fn decoded_jpeg(
+    stream: Vec<u8>,
+    encoded_colour: JpegColour,
+    tile_size: (usize, usize),
+) -> Result<Vec<u8>, Error> {
     use turbojpeg::{Colorspace, Decompressor, Image, PixelFormat};
 
     let failed = |error: turbojpeg::Error| Error::Format(format!("jpeg block: {error}"));
     let mut decompressor = Decompressor::new().map_err(failed)?;
     let header = decompressor.read_header(&stream).map_err(failed)?;
+    check_block_size("jpeg", (header.width, header.height), tile_size)?;
     let declared = matches!(
         (header.colorspace, encoded_colour),
         (Colorspace::Gray, JpegColour::Grey)
@@ -840,9 +872,15 @@ fn decoded_jpeg(stream: Vec<u8>, encoded_colour: JpegColour) -> Result<Vec<u8>, 
     Ok(pixels)
 }
 
-fn webp_pixels(block: Vec<u8>, samples: usize) -> Result<Vec<u8>, Error> {
+fn webp_pixels(
+    block: Vec<u8>,
+    samples: usize,
+    tile_size: (usize, usize),
+) -> Result<Vec<u8>, Error> {
     let failed = |error: image_webp::DecodingError| Error::Format(format!("webp block: {error}"));
     let mut decoder = image_webp::WebPDecoder::new(io::Cursor::new(block)).map_err(failed)?;
+    let (columns, rows) = decoder.dimensions();
+    check_block_size("webp", (columns as usize, rows as usize), tile_size)?;
     let bands = if decoder.has_alpha() { 4 } else { 3 };
     // libtiff reads a 3 band webp into a 4 band tiff, and libwebp writes one when alpha is fully opaque
     if bands != samples && (bands, samples) != (3, 4) {
@@ -976,8 +1014,9 @@ impl<R: RangeRead> CogReader<R> {
         let mut full_resolution: Option<FullResolution> = None;
         for ifd in IfdChain::open(&source)? {
             let ifd = ifd?;
+            let new_subfile_type = ifd.integer(254, 0)?;
             // tiff NewSubfileType bit 2 marks transparency masks
-            if ifd.integer(254, 0)? & 4 != 0 {
+            if new_subfile_type & 4 != 0 {
                 masks.push(parse_mask_ifd(&source, &ifd)?);
                 continue;
             }
@@ -987,7 +1026,11 @@ impl<R: RangeRead> CogReader<R> {
                     levels.push(parsed.level.clone());
                     full_resolution = Some(parsed);
                 }
-                Some(full) => levels.push(parse_overview_ifd(&source, &ifd, &full.level)?),
+                // tiff NewSubfileType bit 0 marks overviews, and gdal reads other ifds as subdatasets
+                Some(full) if new_subfile_type & 1 != 0 => {
+                    levels.push(parse_overview_ifd(&source, &ifd, &full.level)?)
+                }
+                Some(_) => {}
             }
         }
         let Some(full) = full_resolution else {
@@ -1693,15 +1736,16 @@ fn read_stored_planes<R: RangeRead, T: Copy>(
 fn unpacked_tile(l: &CogLevel, bytes: Vec<u8>, rows: usize) -> Result<Vec<u8>, Error> {
     let samples = l.block_samples();
     let expected = l.block_row_bytes() * rows;
+    let tile_size = (l.tile_width, rows);
     if let Some(lerc) = l.lerc {
         return checked_length(lerc_samples(l, lerc, bytes, rows)?, expected);
     }
     let mut raw = match (&l.jpeg, &l.fax) {
-        (Some(jpeg), _) => checked_length(jpeg_pixels(jpeg, bytes)?, expected)?,
+        (Some(jpeg), _) => checked_length(jpeg_pixels(jpeg, bytes, tile_size)?, expected)?,
         (None, Some(fax)) => checked_length(fax_rows(fax, &bytes, rows)?, expected)?,
         // libtiff COMPRESSION_WEBP
         (None, None) if l.compression == 50001 => {
-            checked_length(webp_pixels(bytes, samples)?, expected)?
+            checked_length(webp_pixels(bytes, samples, tile_size)?, expected)?
         }
         (None, None) => decompressed_tile(l.compression, bytes, expected)?,
     };
@@ -3629,6 +3673,38 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_later_page_without_the_reduced_image_bit_is_not_an_overview() {
+        let full = byte_image_entries((32, 32), 16, 1, 1, 1);
+        let mut overview = byte_image_entries((16, 16), 16, 1, 1, 1);
+        overview.push(longs(254, &[1]));
+        let same_format_page = byte_image_entries((16, 16), 16, 1, 1, 1);
+        let mut signed_page = byte_image_entries((8, 8), 16, 1, 1, 1);
+        replace_entry(&mut signed_page, shorts(339, &[2]));
+        // tiff NewSubfileType 2 is FILETYPE_PAGE
+        signed_page.push(longs(254, &[2]));
+        let image = |entries: Vec<TiffEntry>, sample: u8, tiles: usize| TestIfd {
+            entries,
+            blocks: vec![vec![sample; 256]; tiles],
+            striped: false,
+        };
+        let tiff = assemble_tiff(&[
+            image(full, 10, 4),
+            image(same_format_page, 99, 1),
+            image(overview, 20, 1),
+            image(signed_page, 77, 1),
+        ]);
+        let reader = CogReader::open(tiff.as_slice()).unwrap();
+        let sizes: Vec<_> = reader
+            .levels()
+            .iter()
+            .map(|level| (level.width, level.height))
+            .collect();
+        assert_eq!(sizes, [(32, 32), (16, 16)]);
+        assert_eq!(reader.read_window(0, 0, 0, 2, 2).unwrap(), [10.0; 4]);
+        assert_eq!(reader.read_window(1, 0, 0, 2, 2).unwrap(), [20.0; 4]);
+    }
+
     const MASKED_COG_GHOST_AREA: &[u8] = b"GDAL_STRUCTURAL_METADATA_SIZE=000174 bytes\n\
         LAYOUT=IFDS_BEFORE_DATA\nBLOCK_ORDER=ROW_MAJOR\nBLOCK_LEADER=SIZE_AS_UINT4\n\
         BLOCK_TRAILER=LAST_4_BYTES_REPEATED\nKNOWN_INCOMPATIBLE_EDITION=NO\n\
@@ -5259,6 +5335,46 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("4 bands"), "{err}");
+    }
+
+    #[test]
+    fn jpeg_and_webp_blocks_of_another_size_than_their_tile_are_refused_before_decoding() {
+        let read_error = |tiff: Vec<u8>| {
+            CogReader::open(tiff.as_slice())
+                .unwrap()
+                .read_window_typed(0, 0, 0, 1, 1)
+                .unwrap_err()
+                .to_string()
+        };
+        let mut jpeg = three_band_jpeg_ifd(6, YCBCR_JPEG);
+        let block = &mut jpeg.blocks[0];
+        let frame_header = block
+            .windows(2)
+            .position(|marker| marker == [0xFF, 0xC0])
+            .unwrap();
+        // jpeg SOF0 has the height and then the width as 16 bit numbers from byte 5
+        block[frame_header + 5..frame_header + 9]
+            .copy_from_slice(&[65500u16.to_be_bytes(), 65500u16.to_be_bytes()].concat());
+        let error = read_error(assemble_tiff(&[jpeg]));
+        assert!(
+            error.contains("jpeg block is 65500x65500 pixels, and its tile is 16x16"),
+            "{error}"
+        );
+
+        // 8 by 32 pixels have as many samples as the 16 by 16 tile
+        let mut stream = Vec::new();
+        image_webp::WebPEncoder::new(&mut stream)
+            .encode(&[50; 8 * 32 * 3], 8, 32, image_webp::ColorType::Rgb8)
+            .unwrap();
+        let error = read_error(assemble_tiff(&[TestIfd {
+            entries: byte_image_entries(CODED_SIZE, CODED_SIDE, 3, 50001, 2),
+            blocks: vec![stream; 4],
+            striped: false,
+        }]));
+        assert!(
+            error.contains("webp block is 8x32 pixels, and its tile is 16x16"),
+            "{error}"
+        );
     }
 
     fn ascii(tag: u16, text: &str) -> TiffEntry {

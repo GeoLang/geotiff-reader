@@ -4,6 +4,11 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- 2026-12-17: `CogReader::open` takes a later IFD as an overview only when its NewSubfileType has the reduced-image bit, as GDAL does. A coarse read of a multi-page tiff returned the pixels of another page, and a page of another sample type was listed as a level.
+- 2026-12-17: a JPEG or WebP block whose header gives another size than its tile fails before it is decoded. A JPEG header of 65500 by 65500 pixels in a 256 pixel tile allocated 12.9 GB.
+
 ## [0.3.0] - 2026-12-17
 
 ### Added
