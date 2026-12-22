@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-21
+
 ### Fixed
 
 - 2026-12-17: `CogReader::open` takes a later IFD as an overview only when its NewSubfileType has the reduced-image bit, as GDAL does. A coarse read of a multi-page tiff returned the pixels of another page, and a page of another sample type was listed as a level.
